@@ -50,6 +50,7 @@ test("provider preserves threads, deduplicates warnings, handles colon ids and f
       },
       onDidCloseTextDocument: disposable,
       onDidChangeWorkspaceFolders: disposable,
+      registerTextDocumentContentProvider: disposable,
     },
     window: {
       visibleTextEditors: [editor],

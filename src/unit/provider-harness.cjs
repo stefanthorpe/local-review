@@ -34,7 +34,26 @@ const withProvider = async (body, options = {}) => {
       return this.fsPath;
     },
   };
+  // `options.text` gives the document real content that edits through applyEdit change.
   const document = { uri, lineCount: 1, lineAt: () => ({ text: "line" }) };
+  const edits = [];
+  const diffs = [];
+  const contentProviders = {};
+  if (options.text !== undefined) {
+    document.text = options.text;
+    const lines = () => document.text.split("\n");
+    Object.defineProperty(document, "lineCount", { get: () => lines().length });
+    document.lineAt = (i) => ({ text: lines()[i].replace(/\r$/, "") });
+    document.getText = () => document.text;
+    document.offsetAt = (p) =>
+      lines()
+        .slice(0, p.line)
+        .reduce((n, l) => n + l.length + 1, 0) + p.character;
+    document.positionAt = (offset) => {
+      const before = document.text.slice(0, offset).split("\n");
+      return { line: before.length - 1, character: before.at(-1).length };
+    };
+  }
   const editor = { document, viewColumn: 2, selection: { active: { line: 0 } } };
   const folderLookups = [];
   const executed = [];
@@ -93,6 +112,21 @@ const withProvider = async (body, options = {}) => {
         handlers.close = f;
         return disposable();
       },
+      applyEdit: async (edit) => {
+        if (options.applyOk === false) {
+          return false;
+        }
+        for (const e of [...edit.edits].sort((a, b) => b.start - a.start)) {
+          document.text = document.text.slice(0, e.start) + e.text + document.text.slice(e.end);
+          edits.push(e);
+        }
+        return true;
+      },
+      openTextDocument: async () => document,
+      registerTextDocumentContentProvider: (scheme, p) => {
+        contentProviders[scheme] = p;
+        return disposable();
+      },
       getConfiguration: () => ({
         get: (key, fallback) =>
           key === "copyOnComment" ? (options.copyOnComment ?? fallback) : fallback,
@@ -120,8 +154,11 @@ const withProvider = async (body, options = {}) => {
       // Stands in for VS Code's own handler of the add-comment command: it asks the controller's
       // commenting range provider whether the cursor line can take a comment, and only then makes
       // an empty template thread (no context value) there, as the gutter plus does.
-      executeCommand: async (name) => {
+      executeCommand: async (name, ...args) => {
         executed.push(name);
+        if (name === "vscode.diff") {
+          diffs.push(args);
+        }
         if (name === "workbench.action.addComment" && !options.addCommentNoop) {
           const line = editor.selection.active.line;
           const ranges = controller.commentingRangeProvider?.provideCommentingRanges(document);
@@ -144,6 +181,25 @@ const withProvider = async (body, options = {}) => {
     },
     MarkdownString: function (value) {
       this.value = value;
+    },
+    Uri: {
+      from: (parts) => ({
+        ...parts,
+        toString() {
+          return `${parts.scheme}:${parts.path}?${parts.query ?? ""}`;
+        },
+      }),
+    },
+    WorkspaceEdit: function () {
+      this.edits = [];
+      this.replace = (u, range, text) => {
+        this.edits.push({
+          uri: u,
+          start: document.offsetAt(range.start),
+          end: document.offsetAt(range.end),
+          text,
+        });
+      };
     },
     CommentMode: { Preview: 0 },
     CommentThreadState: { Resolved: 1, Unresolved: 0 },
@@ -224,6 +280,10 @@ const withProvider = async (body, options = {}) => {
       watched,
       subscriptions,
       executed,
+      edits,
+      diffs,
+      contentProviders,
+      document,
       folderLookups,
       warnings,
       clipboard,

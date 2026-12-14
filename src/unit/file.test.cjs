@@ -216,7 +216,7 @@ test("extension identity and defaults distinguish the fork", () => {
   const manifest = require("../../package.json");
   assert.equal(manifest.publisher, "stefanthorpe");
   assert.equal(manifest.name, "local-review");
-  assert.equal(manifest.version, "0.1.2");
+  assert.equal(manifest.version, "0.2.0");
   assert.equal(manifest.displayName, "Local Review (file-backed)");
   assert.equal(
     manifest.contributes.configuration.properties["localReview.copyOnComment"].default,
@@ -232,7 +232,7 @@ test("every review write installs or upgrades the guide without following symlin
     const store = new FileCommentStore(root, (message) => warnings.push(message));
     const thread = store.addThread("a", 1, "a", "a");
     const guide = path.join(root, ".local-review/README.md");
-    assert.match(fs.readFileSync(guide, "utf8"), /<!-- local-review guide v5 -->/);
+    assert.match(fs.readFileSync(guide, "utf8"), /<!-- local-review guide v6 -->/);
     fs.writeFileSync(guide, "old guide");
     store.reply("a", thread.id, "agent", "reply");
     assert.match(fs.readFileSync(guide, "utf8"), /find \.local-review -name '\*\.review\.json'/);
@@ -796,6 +796,105 @@ test("the guide example marks a fixed thread resolved, matching the prompt's pol
     const thread = JSON.parse(example).threads[0];
     assert.equal(thread.comments.at(-1).author, "claude");
     assert.equal(thread.status, "resolved");
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+const withSuggestion = (suggestion, body) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "review-"));
+  const warnings = [];
+  try {
+    const store = new FileCommentStore(root, (m) => warnings.push(m));
+    const thread = store.addThread("a.ts", 2, "code", "use a better name");
+    const rel = ".local-review/a.ts.review.json";
+    const abs = path.join(root, rel);
+    const data = JSON.parse(fs.readFileSync(abs, "utf8"));
+    if (suggestion !== undefined) {
+      data.threads[0].suggestion = suggestion;
+    }
+    fs.writeFileSync(abs, JSON.stringify(data));
+    body({ root, store, thread, warnings, rel, abs });
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+};
+
+test("a thread may carry a suggestion; absent leaves the thread as it was", () => {
+  withSuggestion(
+    { before: "const a = 1;", after: "const b = 1;" },
+    ({ store, warnings, rel, root }) => {
+      assert.deepEqual(store.listForFile("a.ts")[0].suggestion, {
+        before: "const a = 1;",
+        after: "const b = 1;",
+      });
+      assert.equal(selfCheck(root, rel).status, 0);
+      assert.deepEqual(warnings, []);
+    },
+  );
+  withSuggestion({ before: "gone", after: "" }, ({ store, root, rel }) => {
+    assert.equal(store.listForFile("a.ts")[0].suggestion.after, "");
+    assert.equal(selfCheck(root, rel).status, 0);
+  });
+  withSuggestion(undefined, ({ store, root, rel }) => {
+    assert.equal("suggestion" in store.listForFile("a.ts")[0], false);
+    assert.equal(selfCheck(root, rel).status, 0);
+  });
+});
+
+test("a malformed suggestion refuses the whole file, naming the thread, in the store and the self-check", () => {
+  const bad = [
+    ["missing after", { before: "x" }],
+    ["missing before", { after: "x" }],
+    ["before wrong type", { before: 1, after: "x" }],
+    ["after wrong type", { before: "x", after: null }],
+    ["empty before", { before: "", after: "x" }],
+    ["not an object", "x"],
+    ["null", null],
+    ["an array", ["x", "y"]],
+  ];
+  for (const [name, suggestion] of bad) {
+    withSuggestion(suggestion, ({ store, warnings, thread, root, rel }) => {
+      assert.equal(store.readThreads("a.ts"), undefined, name);
+      assert.match(warnings.at(-1), new RegExp(`thread 0 \\(${thread.id}\\) suggestion`), name);
+      const result = selfCheck(root, rel);
+      assert.equal(result.status, 1, name);
+      assert.match(result.stdout, /thread 0 suggestion/, name);
+    });
+  }
+});
+
+test("unknown fields inside a suggestion and on the thread survive a write", () => {
+  withSuggestion({ before: "x", after: "y", note: "kept" }, ({ store, thread, abs }) => {
+    store.reply("a.ts", thread.id, "agent", "ok");
+    const saved = JSON.parse(fs.readFileSync(abs, "utf8"));
+    assert.deepEqual(saved.threads[0].suggestion, { before: "x", after: "y", note: "kept" });
+  });
+});
+
+test("applying a suggestion appends a user comment and resolves in one write", () => {
+  withSuggestion({ before: "x", after: "y" }, ({ store, thread }) => {
+    store.applySuggestion("a.ts", thread.id);
+    const [saved] = store.listForFile("a.ts");
+    assert.equal(saved.status, "resolved");
+    assert.equal(saved.comments.length, 2);
+    assert.equal(saved.comments.at(-1).author, "user");
+    assert.equal(saved.comments.at(-1).body, "Applied the suggestion.");
+    assert.equal(saved.comments[0].body, "use a better name");
+    assert.deepEqual(saved.suggestion, { before: "x", after: "y" });
+  });
+});
+
+test("the guide documents the suggestion field", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "review-"));
+  try {
+    new FileCommentStore(root).addThread("a", 1, "a", "a");
+    const guide = fs.readFileSync(path.join(root, ".local-review/README.md"), "utf8");
+    assert.match(guide, /suggestion/);
+    assert.match(guide, /"before"/);
+    assert.match(guide, /non-empty/);
+    assert.match(guide, /whole lines/);
+    assert.match(guide, /empty string deletes|empty `after`/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

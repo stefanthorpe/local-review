@@ -2,7 +2,7 @@
   "name": "local-review",
   "displayName": "Local Review (file-backed)",
   "description": "Review comments on diff and editor lines, saved as files that AI agents can read, reply to and resolve",
-  "version": "0.1.2",
+  "version": "0.2.0",
   "publisher": "stefanthorpe",
   "license": "MIT",
   "repository": {
@@ -61,6 +61,14 @@
         "title": "Reopen"
       },
       {
+        "command": "localReview.applySuggestion",
+        "title": "Apply Suggestion"
+      },
+      {
+        "command": "localReview.showSuggestionDiff",
+        "title": "Show Suggestion Diff"
+      },
+      {
         "command": "localReview.add",
         "title": "Add Comment"
       },
@@ -111,6 +119,16 @@
           "command": "localReview.reopen",
           "group": "inline",
           "when": "commentController == localReview && commentThread =~ /localReviewThread:resolved/"
+        },
+        {
+          "command": "localReview.applySuggestion",
+          "group": "inline",
+          "when": "commentController == localReview && commentThread =~ /^suggest-localReviewThread:open:/"
+        },
+        {
+          "command": "localReview.showSuggestionDiff",
+          "group": "inline",
+          "when": "commentController == localReview && commentThread =~ /^suggest-localReviewThread:open:/"
         }
       ],
       "comments/commentThread/context": [
@@ -142,6 +160,14 @@
         },
         {
           "command": "localReview.deleteComment",
+          "when": "false"
+        },
+        {
+          "command": "localReview.applySuggestion",
+          "when": "false"
+        },
+        {
+          "command": "localReview.showSuggestionDiff",
           "when": "false"
         }
       ]
