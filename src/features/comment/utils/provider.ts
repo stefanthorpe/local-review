@@ -54,6 +54,8 @@ const lettersOnly = (name: string) =>
     .replace(/[^\p{L}]/gu, "");
 const RESERVED_AUTHOR = lettersOnly(SUGGESTION_AUTHOR);
 const SUGGESTION_UNSHOWN = "_This suggestion could not be shown, so it cannot be applied._";
+const SUGGESTION_CHANGED_WARNING =
+  "This suggestion changed since it was shown. Check it again before applying.";
 const SUGGESTION_UNSHOWN_WARNING = "This suggestion could not be shown, so it cannot be applied.";
 const NOT_STORABLE =
   "Comments are only saved for files in a git repository under ~/git, or under the open folder.";
@@ -134,13 +136,18 @@ export const createCommentProvider = (
   // the language and whether the document holds it in code or front matter, so a document change
   // that moves no line across a fence recomputes the stale note alone.
   const suggestionBodies = new Map<string, { key: string; body: string }>();
+  const renderKey = (suggestion: Suggestion, language: string, inCode: boolean) =>
+    JSON.stringify([suggestion.before, suggestion.after, language, inCode]);
+  // Whether the document holds the suggestion in code or front matter, as the renderer is told.
+  const inCodeOf = (text: string, suggestion: Suggestion, language: string) =>
+    language === "markdown" && suggestionInCode(text, suggestion);
   const suggestionBody = (
     id: string,
     suggestion: Suggestion,
     language: string,
     inCode: boolean,
   ) => {
-    const key = JSON.stringify([suggestion.before, suggestion.after, language, inCode]);
+    const key = renderKey(suggestion, language, inCode);
     const cached = suggestionBodies.get(id);
     if (cached?.key === key) {
       return cached.body;
@@ -315,7 +322,7 @@ export const createCommentProvider = (
               `${key}\0${item.id}`,
               item.suggestion,
               document.languageId,
-              document.languageId === "markdown" && suggestionInCode(text, item.suggestion),
+              inCodeOf(text, item.suggestion, document.languageId),
             ),
             stale,
           );
@@ -413,6 +420,13 @@ export const createCommentProvider = (
       }
     }
   };
+  const refreshOpenEditors = (uri: vscode.Uri) => {
+    for (const editor of vscode.window.visibleTextEditors) {
+      if (editor.document.uri.toString() === uri.toString()) {
+        refreshForEditor(editor);
+      }
+    }
+  };
   // The text of the suggestion's file as the editor holds it (unsaved edits included), the stored
   // suggestion and where it would apply, or the reason it cannot.
   const suggestionTarget = async (thread: vscode.CommentThread) => {
@@ -440,6 +454,21 @@ export const createCommentProvider = (
       return undefined;
     }
     const document = await vscode.workspace.openTextDocument(thread.uri);
+    // What is applied or previewed is what was drawn: the suggestion on disk and the document's
+    // live code classification must match what was last rendered for this thread.
+    const shown = suggestionBodies.get(`${thread.uri.toString()}\0${id}`);
+    if (
+      shown?.key !==
+      renderKey(
+        item.suggestion,
+        document.languageId,
+        inCodeOf(document.getText(), item.suggestion, document.languageId),
+      )
+    ) {
+      void vscode.window.showWarningMessage(SUGGESTION_CHANGED_WARNING);
+      refreshOpenEditors(thread.uri);
+      return undefined;
+    }
     const match = locateSuggestion(
       document.getText(),
       item.suggestion,
@@ -452,13 +481,6 @@ export const createCommentProvider = (
       return undefined;
     }
     return { info, id, item, document, match };
-  };
-  const refreshOpenEditors = (uri: vscode.Uri) => {
-    for (const editor of vscode.window.visibleTextEditors) {
-      if (editor.document.uri.toString() === uri.toString()) {
-        refreshForEditor(editor);
-      }
-    }
   };
   // Threads whose suggestion is being applied: a second call for the same thread, made while the
   // first is awaiting VS Code, would otherwise edit the file a second time.

@@ -503,11 +503,19 @@ const scan = (text: string, suggestion: Suggestion): Scan => {
   return { eol, starts, wanted, firsts };
 };
 const STRICT_OPEN = /^ {0,3}(`{3,}|~{3,})(.*)$/;
-// Marks the fenced lines of `rows` from `first` on, under one reading of what a fence is.
-const markFences = (rows: string[], first: number, strict: boolean, marked: boolean[]) => {
+// Marks the fenced lines of `rows` from `first` on, under one reading of what a fence is: with
+// list and quote markers stripped before the test (`strip`) or kept, and strict or lenient.
+const markFences = (
+  rows: string[],
+  first: number,
+  strict: boolean,
+  strip: boolean,
+  marked: boolean[],
+) => {
   let fence: string | undefined;
   for (let index = first; index < rows.length; index++) {
-    const content = withoutBoxes(rows[index] as string, strict);
+    const row = rows[index] as string;
+    const content = strip ? withoutBoxes(row, strict) : strict ? row : row.trimStart();
     if (fence === undefined) {
       const opener = strict ? STRICT_OPEN.exec(content) : FENCE_OPEN.exec(content);
       const open = opener?.[1];
@@ -525,13 +533,13 @@ const markFences = (rows: string[], first: number, strict: boolean, marked: bool
     }
   }
 };
-// The lines of a document that are code or front matter. Code errs on the side of marking: a line
-// wrongly marked only costs the word view (the plain before-and-after block is always correct),
-// while a line wrongly left unmarked can hide a change that Apply writes. So where two readings of
-// the document are possible, the union is marked: fenced blocks under a lenient reading (any
-// indentation, any info string) and a strict one (CommonMark), each from the start of the document
-// and from after the front matter, the fence lines included, to the end of the document when
-// unclosed. Front matter is `---` or `+++` on the first line that is not blank (after an optional
+// The lines of a document that are code or front matter. Code errs towards marking: a line
+// wrongly marked only costs the word view (the plain before-and-after block is always correct).
+// Detection is not a Markdown parser, so it marks the union of several readings of the fences:
+// {list and quote markers stripped, kept} x {lenient (any indentation, any info string), strict
+// (CommonMark)}, each from the start of the document and from after the front matter, the fence
+// lines included, to the end of the document when unclosed. Some shapes are still misread (a fence
+// left unclosed inside a list item, for one); Show Suggestion Diff always shows the true change. Front matter is `---` or `+++` on the first line that is not blank (after an optional
 // byte-order mark) to the same marker (`...` also closes YAML) on a later line; not front matter
 // when never closed. Lines are split as `scan` splits them.
 const codeLines = (text: string): boolean[] => {
@@ -550,8 +558,10 @@ const codeLines = (text: string): boolean[] => {
     marked[i] = true;
   }
   for (const first of [0, close + 1]) {
-    markFences(rows, first, false, marked);
-    markFences(rows, first, true, marked);
+    for (const strip of [true, false]) {
+      markFences(rows, first, false, strip, marked);
+      markFences(rows, first, true, strip, marked);
+    }
   }
   return marked;
 };

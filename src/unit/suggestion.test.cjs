@@ -709,12 +709,12 @@ test("a fence opened on a list-marker or block-quote line is code to the classif
 // document is padded line by line with trailing spaces, which no fence or block rule reads, so each
 // line occurs once and can be asked about alone.
 const BOX = /^ {0,3}(?:>|[-*+]|\d+[.)])(?: |$)/;
-const referenceMarks = (rows, strict) => {
+const referenceMarks = (rows, strict, keep = false) => {
   const marked = rows.map(() => false);
   let open = null;
   for (const [i, row] of rows.entries()) {
     let rest = row;
-    for (let m = (strict ? BOX : /^\s*(?:>|[-*+]|\d+[.)])\s*/).exec(rest); m; ) {
+    for (let m = keep ? null : (strict ? BOX : /^\s*(?:>|[-*+]|\d+[.)])\s*/).exec(rest); m; ) {
       rest = rest.slice(m[0].length);
       m = (strict ? BOX : /^\s*(?:>|[-*+]|\d+[.)])\s*/).exec(rest);
     }
@@ -738,7 +738,7 @@ const referenceMarks = (rows, strict) => {
   return marked;
 };
 
-test("property: codeLines marks the union of a strict and a lenient reading of fences; no fence-like line, no mark", () => {
+test("property: codeLines marks the union of four readings of fences (markers stripped or kept, strict or lenient); no fence-like line, no mark", () => {
   const random = generator(20261215);
   const pick = (list) => list[Math.floor(random() * list.length)];
   const fenceLine = () => {
@@ -764,9 +764,11 @@ test("property: codeLines marks the union of a strict and a lenient reading of f
     const text = rows.join("\n");
     const strict = referenceMarks(rows, true);
     const lenient = referenceMarks(rows, false);
+    const keptStrict = referenceMarks(rows, true, true);
+    const keptLenient = referenceMarks(rows, false, true);
     for (const [i, row] of rows.entries()) {
       const got = suggestionInCode(text, s(row, "x"));
-      if (strict[i] || lenient[i]) {
+      if (strict[i] || lenient[i] || keptStrict[i] || keptLenient[i]) {
         assert.ok(got, `line ${i} of ${JSON.stringify(text)}`);
         withFences++;
       }

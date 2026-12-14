@@ -939,3 +939,100 @@ test("prose around two fenced blocks and front matter is not marked as code", as
     );
   }
 });
+
+const inFence = async (text, before, after) => {
+  const line = text.split("\n").indexOf(before.split("\n")[0]) + 1;
+  await withProvider(
+    async (ctx) => {
+      assert.match(
+        bodyOf(ctx, line, before.split("\n")[0], { before, after }),
+        /^`{3,}diff\n/,
+        text,
+      );
+    },
+    { text, languageId: "markdown" },
+  );
+};
+
+test("a marker-prefixed fence line inside a code block does not close it", async () => {
+  await inFence(
+    "# Usage\n\n```ts\n/**\n * Example:\n * ```ts\n * load(config);\n * ```\n */\nconst cache = new Map();\nexport const load = build(cache);\n```\n\nDone.\n",
+    "const cache = new Map();\nexport const load = build(cache);",
+    "const cache = new Map(); export const load = build(store);",
+  );
+});
+
+test("a C block comment holding a bare pair of marker-prefixed fences does not unmark the code after it", async () => {
+  await inFence(
+    "```c\n/*\n * ```\n * text\n * ```\n */\nint a = 1;\nint b = 2;\n```\n",
+    "int a = 1;\nint b = 2;",
+    "int a = 1; int b = 3;",
+  );
+});
+
+test("a fence left unclosed in a block quote does not unmark a later code block", async () => {
+  await inFence(
+    "> ```\n> quoted code\n\nSome prose.\n\n```\nalpha = 1\nbeta = 2\n```\n\nDone.\n",
+    "alpha = 1\nbeta = 2",
+    "alpha = 1 beta = 3",
+  );
+});
+
+const CHANGED_WARNING =
+  "This suggestion changed since it was shown. Check it again before applying.";
+
+test("a suggestion rewritten in the review file after it was shown is not applied or diffed", async () => {
+  await withProvider(
+    async (ctx) => {
+      const { rendered } = seed(ctx, { before: "mid", after: "middle" });
+      const review = ctx.store.reviewPath("sub/a");
+      const rewrite = (after) => {
+        const data = JSON.parse(fs.readFileSync(review, "utf8"));
+        data.threads[0].suggestion.after = after;
+        fs.writeFileSync(review, JSON.stringify(data));
+      };
+      rewrite("something else");
+      await ctx.commands["localReview.applySuggestion"](rendered);
+      assert.equal(ctx.document.text, TEXT);
+      assert.equal(ctx.edits.length, 0);
+      assert.deepEqual(ctx.warnings, [CHANGED_WARNING]);
+      assert.equal(ctx.store.listForFile("sub/a")[0].status, "open");
+      assert.equal(rendered.comments[1].body.value, "~~mid~~ **something else**");
+      rewrite("another");
+      await ctx.commands["localReview.showSuggestionDiff"](rendered);
+      assert.deepEqual(ctx.warnings, [CHANGED_WARNING, CHANGED_WARNING]);
+      assert.equal(rendered.comments[1].body.value, "~~mid~~ **another**");
+    },
+    { text: TEXT },
+  );
+});
+
+test("lines that moved inside a fence after the suggestion was shown are not edited", async () => {
+  const prose = "# Checks\n\n// validate input\nvalidate(input);\n\nDone.\n";
+  await withProvider(
+    async (ctx) => {
+      const { rendered } = seed(ctx, VALIDATE, 3, "// validate input");
+      ctx.document.text = "# Checks\n\n```js\n// validate input\nvalidate(input);\n```\n\nDone.\n";
+      await ctx.commands["localReview.applySuggestion"](rendered);
+      assert.equal(ctx.edits.length, 0);
+      assert.deepEqual(ctx.warnings, [CHANGED_WARNING]);
+      assert.equal(rendered.comments[1].body.value, FENCED_VIEW);
+      await ctx.commands["localReview.applySuggestion"](rendered);
+      assert.equal(ctx.edits.length, 1);
+    },
+    { text: prose, languageId: "markdown" },
+  );
+});
+
+test("an unchanged suggestion still applies after the document moved without crossing a fence", async () => {
+  await withProvider(
+    async (ctx) => {
+      const { rendered } = seed(ctx, { before: "mid", after: "middle" });
+      ctx.document.text = `new\n${TEXT}`;
+      await ctx.commands["localReview.applySuggestion"](rendered);
+      assert.equal(ctx.edits.length, 1);
+      assert.deepEqual(ctx.warnings, []);
+    },
+    { text: TEXT },
+  );
+});

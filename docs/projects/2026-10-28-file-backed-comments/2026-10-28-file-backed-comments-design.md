@@ -1,5 +1,5 @@
 ---
-version: 14
+version: 15
 ---
 
 # File-Backed Review Comments - Architecture Design
@@ -353,9 +353,14 @@ TDD per the RS universal rules.
 
 ## Changelog
 
+### v15 — 2026-12-14
+
+- Marker stripping may only add marks: code lines are the union of four readings of the fences (list and quote markers stripped or kept, each lenient or strict), so a marker-prefixed fence line inside a real code block cannot close it for the others. Code detection marks the union of several readings of the fences and errs towards the plain diff block; it is not a Markdown parser, some shapes are still misread (for example a fence left unclosed inside a list item), and Show Suggestion Diff always shows the true change.
+- Apply and Show Suggestion Diff act only on what was shown: the suggestion read from disk and the document's live code classification are compared with what was last rendered for the thread; if either differs, nothing is edited, the thread is refreshed and the user is warned. A thread with nothing rendered is refused the same way.
+
 ### v14 — 2026-12-14
 
-- Code detection over-marks: a line wrongly marked only costs the word view, a line wrongly left unmarked can hide a change Apply writes. Fences are read through block-quote and list markers, under a lenient and a strict (CommonMark) reading whose marks are united, and front matter may close with `...` or follow a byte-order mark or blank lines.
+- Fences are read through block-quote and list markers, under a lenient and a strict (CommonMark) reading whose marks are united, and front matter may close with `...` or follow a byte-order mark or blank lines.
 
 ### v13 — 2026-12-14
 
