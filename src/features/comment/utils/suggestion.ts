@@ -90,9 +90,11 @@ interface Token {
 const ODD_CHARACTER = /[^\S ]|[\p{Cc}\p{Cf}ᅟᅠㅤ⠀ﾠ]/u;
 const plainSpacing = (text: string) =>
   text.split("\n").every((line) => !ODD_CHARACTER.test(line) && !/ $|\S {2,}|\\$/.test(line));
-// Lines that stand alone: headings, block quotes, HTML, link definitions, table rows, rules,
-// setext underlines, and `key: value` lines (front matter).
-const OWN_LINE = /^(?:#{1,6}(?:\s|$)|>|<|\[[^\]]*\]:|(?:[-*_]{3,}|={2,})\s*$)|\|/;
+// Lines that stand alone: headings, block quotes, HTML, link definitions, table rows, thematic
+// breaks (three or more of one of - * _, spaces allowed between), and setext underlines of any
+// length (= or - alone on the line).
+const OWN_LINE = /^(?:#{1,6}(?:\s|$)|>|<|\[[^\]]*\]:|(?:([-*_])(?:\s*\1){2,}|=+|-+)\s*$)|\|/;
+// A `key: value` line stands alone (front matter) only where no paragraph or list item is open.
 const KEY_LINE = /^[A-Za-z_][\w.-]*:(?:\s|$)/;
 const LIST_MARKER = /^([-*+]|\d+[.)])(?:\s|$)/;
 const FENCE_OPEN = /^(`{3,}|~{3,})/;
@@ -125,7 +127,10 @@ const classify = (text: string): Line[] => {
     const opener = FENCE_OPEN.exec(content);
     const marker = LIST_MARKER.exec(content);
     const own =
-      content === "" || opener !== null || OWN_LINE.test(content) || KEY_LINE.test(content);
+      content === "" ||
+      opener !== null ||
+      OWN_LINE.test(content) ||
+      (open === undefined && KEY_LINE.test(content));
     const join =
       open !== undefined &&
       !own &&
@@ -405,7 +410,7 @@ const fencedDiff = ({ before, after }: Suggestion): string => {
 export const withStale = (shown: string, stale: boolean): string =>
   stale ? `${shown}\n\n${STALE_NOTE}` : shown;
 // The text the extension shows for a suggestion; an agent never hand-writes it. For a Markdown
-// document, and only when it loses nothing, the change is marked word by word across the whole
+// document (`inCode` false: see `suggestionInCode`), and only when it loses nothing, the change is marked word by word across the whole
 // suggestion, so re-wrapping a paragraph marks nothing. Every other document, and every
 // suggestion the word view cannot show without loss (or a deletion, or text that is only
 // whitespace), gets a fenced `diff` block. Document text never reaches the output as live
@@ -414,24 +419,27 @@ export const renderSuggestion = (
   suggestion: Suggestion,
   stale: boolean,
   language: string | undefined,
+  inCode = false,
 ): string => {
   const words =
-    language !== "markdown" || suggestion.before.trim() === "" || suggestion.after.trim() === ""
+    language !== "markdown" ||
+    inCode ||
+    suggestion.before.trim() === "" ||
+    suggestion.after.trim() === ""
       ? undefined
       : wordView(suggestion.before, suggestion.after);
   return withStale(words ?? fencedDiff(suggestion), stale);
 };
-// Where to apply a suggestion: the whole-line occurrence of `before` nearest `line` (0-based),
-// the earlier one on a tie. `after` comes back in the document's own line endings. The
-// replacement is returned as data and never goes through a replace pattern. The text is compared
-// line by line with a Knuth-Morris-Pratt scan, so the work is linear in the document plus
-// `before`. A deletion takes the line break with the lines (the break before them when they end
-// the file), so no blank line is left; the preview document is built from the same range.
-export const locateSuggestion = (
-  text: string,
-  suggestion: Suggestion,
-  line: number,
-): SuggestionMatch | undefined => {
+interface Scan {
+  eol: string;
+  starts: number[];
+  wanted: string[];
+  // The line index each whole-line occurrence of `before` starts on.
+  firsts: number[];
+}
+// Every whole-line occurrence of `before` in `text`. The text is compared line by line with a
+// Knuth-Morris-Pratt scan, so the work is linear in the document plus `before`.
+const scan = (text: string, suggestion: Suggestion): Scan => {
   const crlf = text.includes("\r\n");
   const eol = crlf ? "\r\n" : "\n";
   const wanted = lines(suggestion.before);
@@ -457,7 +465,7 @@ export const locateSuggestion = (
     k += wanted[i] === wanted[k] ? 1 : 0;
     fail.push(k);
   }
-  let best: { start: number; distance: number } | undefined;
+  const firsts: number[] = [];
   for (let i = 0, k = 0; i < cores.length; i++) {
     while (k > 0 && cores[i] !== wanted[k]) {
       k = fail[k - 1] as number;
@@ -471,6 +479,75 @@ export const locateSuggestion = (
     if ((broken[i] as number) - (broken[first] as number) > 0) {
       continue;
     }
+    firsts.push(first);
+  }
+  return { eol, starts, wanted, firsts };
+};
+// The lines of a document that are code or front matter: a fenced block from its opening fence to
+// its closer (to the end of the document when unclosed), the fence lines included, and leading
+// front matter, `---` or `+++` on the first line to the same marker on a later line (not front
+// matter when never closed). Lines are split as `scan` splits them.
+const codeLines = (text: string): boolean[] => {
+  const rows = text.split("\n").map((row) => row.replace(/\r$/, ""));
+  const marked: boolean[] = rows.map(() => false);
+  const front = /^(---|\+\+\+)\s*$/.exec(rows[0] ?? "")?.[1];
+  const close =
+    front === undefined ? -1 : rows.findIndex((row, i) => i > 0 && row.trimEnd() === front);
+  for (let i = 0; i <= close; i++) {
+    marked[i] = true;
+  }
+  let fence: string | undefined;
+  for (const [index, row] of rows.entries()) {
+    if (index <= close) {
+      continue;
+    }
+    const content = row.trimStart();
+    if (fence === undefined) {
+      fence = FENCE_OPEN.exec(content)?.[1];
+      marked[index] = fence !== undefined;
+    } else {
+      marked[index] = true;
+      if (new RegExp(`^${fence[0]}{${fence.length},}\\s*$`).test(content)) {
+        fence = undefined;
+      }
+    }
+  }
+  return marked;
+};
+// True when any whole-line occurrence of `before` starts, ends or runs through a line of a fenced
+// code block or of front matter. The word view reads each line as prose, which a code block is not,
+// and the renderer sees only the suggestion's lines, so the provider asks this of the document. It
+// takes every occurrence, not the one Apply would pick, so what is shown can never differ from
+// where the edit lands. An occurrence that is not found is not code: a stale suggestion is not
+// reclassified.
+export const suggestionInCode = (text: string, suggestion: Suggestion): boolean => {
+  const { firsts, wanted } = scan(text, suggestion);
+  if (firsts.length === 0) {
+    return false;
+  }
+  const marked = codeLines(text);
+  // Prefix counts, so a match of any length is tested in one step.
+  const before = [0];
+  for (const line of marked) {
+    before.push((before.at(-1) as number) + (line ? 1 : 0));
+  }
+  return firsts.some(
+    (first) => (before[first + wanted.length] as number) - (before[first] as number) > 0,
+  );
+};
+// Where to apply a suggestion: the whole-line occurrence of `before` nearest `line` (0-based),
+// the earlier one on a tie. `after` comes back in the document's own line endings. The
+// replacement is returned as data and never goes through a replace pattern. A deletion takes the
+// line break with the lines (the break before them when they end the file), so no blank line is
+// left; the preview document is built from the same range.
+export const locateSuggestion = (
+  text: string,
+  suggestion: Suggestion,
+  line: number,
+): SuggestionMatch | undefined => {
+  const { eol, starts, wanted, firsts } = scan(text, suggestion);
+  let best: { start: number; distance: number } | undefined;
+  for (const first of firsts) {
     const distance = Math.abs(first - line);
     if (!best || distance < best.distance) {
       best = { start: starts[first] as number, distance };

@@ -666,3 +666,29 @@ test("a suggestion with 200,000 backtick runs renders without throwing", () => {
   assert.ok(out.startsWith("``diff\n") || out.startsWith("```diff\n"));
   assert.ok(out.endsWith("`"));
 });
+
+test("a setext underline of any length and a thematic break with inner spaces never join", () => {
+  for (const [before, after] of [
+    ["Release notes\n--\nShipped the old parser.", "Release notes -- Shipped the new parser."],
+    ["Totals = the old sum", "Totals\n=\nthe new sum"],
+    ["one\n_ _ _\ntwo old", "one _ _ _ two new"],
+    ["one\n- - -\ntwo old", "one - - - two new"],
+    ["one\n* * *\ntwo old", "one * * * two new"],
+  ]) {
+    assert.ok(FENCED.test(renderSuggestion(s(before, after), false)), before);
+  }
+});
+
+test("a key line inside an open paragraph or list item stays in it; a key block is still fenced", () => {
+  const before =
+    "The release needs one thing: that every\nagent: a schedule and an owner are\nnamed old before it ships.";
+  const after =
+    "The release needs one thing: that every agent: a schedule and an owner are named new before it ships.";
+  assert.equal(
+    renderSuggestion(s(before, after), false),
+    "The release needs one thing: that every agent: a schedule and an owner are named ~~old~~ **new** before it ships.",
+  );
+  assert.ok(
+    FENCED.test(renderSuggestion(s("title: Plan\nversion: 1", "title: Plan version: 2"), false)),
+  );
+});

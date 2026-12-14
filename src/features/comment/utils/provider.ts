@@ -6,7 +6,13 @@ import { createHash, randomBytes } from "node:crypto";
 import { addGitExclude, addReviewIgnore, FileCommentStore } from "./file-store";
 import { isNoRepository, ownGitDir, runGit } from "./git";
 import { repin } from "./anchor";
-import { locateSuggestion, renderSuggestion, withStale, type Suggestion } from "./suggestion";
+import {
+  locateSuggestion,
+  renderSuggestion,
+  suggestionInCode,
+  withStale,
+  type Suggestion,
+} from "./suggestion";
 import { isUnderGitHome, resolveRoot } from "./root";
 import { getEditorFileName } from "../../editor/utils/detector";
 import { formatStandardComment } from "./format";
@@ -48,6 +54,7 @@ const lettersOnly = (name: string) =>
     .replace(/[^\p{L}]/gu, "");
 const RESERVED_AUTHOR = lettersOnly(SUGGESTION_AUTHOR);
 const SUGGESTION_UNSHOWN = "_This suggestion could not be shown, so it cannot be applied._";
+const SUGGESTION_UNSHOWN_WARNING = "This suggestion could not be shown, so it cannot be applied.";
 const NOT_STORABLE =
   "Comments are only saved for files in a git repository under ~/git, or under the open folder.";
 
@@ -123,16 +130,22 @@ export const createCommentProvider = (
     }
     return { store, relative: resolved.relative, root: resolved.root };
   };
-  // The rendered suggestion of each thread, by file and thread id. It depends only on the
-  // suggestion and the language, so a document change recomputes the stale note alone.
+  // The rendered suggestion of each thread, by file and thread id. It depends on the suggestion,
+  // the language and whether the document holds it in code or front matter, so a document change
+  // that moves no line across a fence recomputes the stale note alone.
   const suggestionBodies = new Map<string, { key: string; body: string }>();
-  const suggestionBody = (id: string, suggestion: Suggestion, language: string) => {
-    const key = JSON.stringify([suggestion.before, suggestion.after, language]);
+  const suggestionBody = (
+    id: string,
+    suggestion: Suggestion,
+    language: string,
+    inCode: boolean,
+  ) => {
+    const key = JSON.stringify([suggestion.before, suggestion.after, language, inCode]);
     const cached = suggestionBodies.get(id);
     if (cached?.key === key) {
       return cached.body;
     }
-    const body = renderSuggestion(suggestion, false, language);
+    const body = renderSuggestion(suggestion, false, language, inCode);
     suggestionBodies.set(id, { key, body });
     return body;
   };
@@ -298,7 +311,12 @@ export const createCommentProvider = (
         try {
           const stale = item.status === "open" && !locateSuggestion(text, item.suggestion, 0);
           shown = withStale(
-            suggestionBody(`${key}\0${item.id}`, item.suggestion, document.languageId),
+            suggestionBody(
+              `${key}\0${item.id}`,
+              item.suggestion,
+              document.languageId,
+              document.languageId === "markdown" && suggestionInCode(text, item.suggestion),
+            ),
             stale,
           );
           applicable = true;
@@ -413,6 +431,12 @@ export const createCommentProvider = (
     const item = items.find((t) => t.id === id);
     if (!item?.suggestion) {
       void vscode.window.showWarningMessage("This thread has no suggestion to apply.");
+      return undefined;
+    }
+    // The menu hides both commands on a thread whose suggestion was not shown; the handlers refuse
+    // it too, so the edit never lands on text the reader was not shown.
+    if (!thread.contextValue?.startsWith(SUGGESTION_MARKER)) {
+      void vscode.window.showWarningMessage(SUGGESTION_UNSHOWN_WARNING);
       return undefined;
     }
     const document = await vscode.workspace.openTextDocument(thread.uri);

@@ -1,5 +1,5 @@
 ---
-version: 12
+version: 13
 ---
 
 # File-Backed Review Comments - Architecture Design
@@ -352,6 +352,10 @@ TDD per the RS universal rules.
   deadline; none is a fixed sleep.
 
 ## Changelog
+
+### v13 — 2026-12-14
+
+- Code blocks and front matter inside a Markdown document get the plain diff block: the provider marks fenced and front-matter lines and passes that to the renderer (part of the render cache key) when any whole-line occurrence of `before` touches one. Apply and Show Suggestion Diff refuse a thread whose suggestion was not shown. A setext underline of any length and a thematic break with inner spaces never join, and a `key: value` line is its own block only when no paragraph or list item is open.
 
 ### v12 — 2026-12-14
 

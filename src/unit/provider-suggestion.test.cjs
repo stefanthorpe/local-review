@@ -739,10 +739,123 @@ test("a thread whose suggestion cannot be rendered is shown as such, cannot be a
         assert.equal(suggestionOf(boom).length, 1);
         assert.match(suggestionOf(boom)[0].body.value, /could not be shown/i);
         assert.match(suggestionOf(boom)[0].body.value, /cannot be applied/i);
+        const before = ctx.document.text;
+        const editsBefore = ctx.edits.length;
+        const warningsBefore = ctx.warnings.length;
+        await ctx.commands["localReview.applySuggestion"](boom);
+        await ctx.commands["localReview.showSuggestionDiff"](boom);
+        assert.equal(ctx.document.text, before);
+        assert.equal(ctx.edits.length, editsBefore);
+        assert.equal(ctx.warnings.length, warningsBefore + 2);
+        assert.match(ctx.warnings.at(-1), /could not be shown/i);
       },
       { text: TEXT },
     );
   } finally {
     spy.restore();
   }
+});
+
+const FENCED_DOC =
+  "# Checks\n\nRun this before a release:\n\n```js\n// validate input\nvalidate(input);\nship();\n```\n\nDone.\n";
+const VALIDATE = {
+  before: "// validate input\nvalidate(input);",
+  after: "// validate the input validate(input);",
+};
+const FENCED_VIEW =
+  "```diff\n- // validate input\n- validate(input);\n+ // validate the input validate(input);\n```";
+const bodyOf = (ctx, line, anchor, suggestion) =>
+  seed(ctx, suggestion, line, anchor).rendered.comments[1].body.value;
+
+test("a suggestion inside a fenced code block of a Markdown document gets the fenced diff", async () => {
+  await withProvider(
+    async (ctx) => {
+      assert.equal(bodyOf(ctx, 6, "// validate input", VALIDATE), FENCED_VIEW);
+    },
+    { text: FENCED_DOC, languageId: "markdown" },
+  );
+});
+
+test("the same pair in a plain prose paragraph still gets the word view", async () => {
+  await withProvider(
+    async (ctx) => {
+      assert.equal(
+        bodyOf(ctx, 3, "// validate input", VALIDATE),
+        "// validate **the** input validate(input);",
+      );
+    },
+    { text: "# Checks\n\n// validate input\nvalidate(input);\n\nDone.\n", languageId: "markdown" },
+  );
+});
+
+test("lines inside YAML and TOML front matter get the fenced diff", async () => {
+  const cases = [
+    [
+      "---\ntitle: Plan\nowner: Sam\n---\n\nBody text.\n",
+      "title: Plan\nowner: Sam",
+      "title: Plan owner: Priya",
+    ],
+    [
+      '+++\ntitle = "Plan"\nowner = "Sam"\n+++\n\nBody text.\n',
+      'title = "Plan"\nowner = "Sam"',
+      'title = "Plan" owner = "Priya"',
+    ],
+  ];
+  for (const [text, before, after] of cases) {
+    await withProvider(
+      async (ctx) => {
+        assert.match(bodyOf(ctx, 2, before.split("\n")[0], { before, after }), /^```diff\n/);
+      },
+      { text, languageId: "markdown" },
+    );
+  }
+});
+
+test("a before in prose and in a fence gets the fenced diff, whichever the pinned line is", async () => {
+  const text = "set -e\ncd build\n\ntext\n\n```sh\nset -e\ncd build\n```\n";
+  const suggestion = { before: "set -e\ncd build", after: "set -e cd dist" };
+  for (const [line, anchor] of [
+    [1, "set -e"],
+    [7, "set -e"],
+  ]) {
+    await withProvider(
+      async (ctx) => {
+        assert.match(bodyOf(ctx, line, anchor, suggestion), /^```diff\n/);
+      },
+      { text, languageId: "markdown" },
+    );
+  }
+});
+
+test("a document edit that moves the lines into or out of a fence renders afresh", async () => {
+  const prose = "# Checks\n\n// validate input\nvalidate(input);\n\nDone.\n";
+  await withProvider(
+    async (ctx) => {
+      const { rendered } = seed(ctx, VALIDATE, 3, "// validate input");
+      const word = "// validate **the** input validate(input);";
+      assert.equal(rendered.comments[1].body.value, word);
+      ctx.document.text = "# Checks\n\n```js\n// validate input\nvalidate(input);\n```\n\nDone.\n";
+      ctx.provider.refreshForEditor(ctx.editor);
+      assert.equal(rendered.comments[1].body.value, FENCED_VIEW);
+      ctx.document.text = prose;
+      ctx.provider.refreshForEditor(ctx.editor);
+      assert.equal(rendered.comments[1].body.value, word);
+    },
+    { text: prose, languageId: "markdown" },
+  );
+});
+
+test("an unclosed fence runs to the end of the document, and a stale suggestion keeps its view", async () => {
+  await withProvider(
+    async (ctx) => {
+      assert.match(bodyOf(ctx, 4, "// validate input", VALIDATE), /^```diff\n/);
+    },
+    { text: "# Checks\n\n```js\n// validate input\nvalidate(input);\n", languageId: "markdown" },
+  );
+  await withProvider(
+    async (ctx) => {
+      assert.match(bodyOf(ctx, 3, "other", VALIDATE), /^\/\/ validate/);
+    },
+    { text: "# Checks\n\nother\n", languageId: "markdown" },
+  );
 });
