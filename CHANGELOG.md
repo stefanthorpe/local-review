@@ -4,11 +4,12 @@ All notable changes to this extension are listed here.
 
 ## [0.2.0]
 
-- A thread can carry a suggested change (`suggestion` with `before` and `after`). It shows as a diff under the first comment.
-- **Apply Suggestion** on an open thread edits the file (left unsaved), adds an "Applied the suggestion." comment and resolves the thread. If the text has changed it warns and changes nothing.
-- **Show Suggestion Diff** opens the file next to the file with the suggestion applied.
-- A suggestion whose text is no longer in the file is marked stale.
-- Agent guide v6 documents the field; a malformed suggestion refuses the review file like any other schema error.
+- A thread can carry a suggested change (`suggestion` with `before` and `after`). It shows as its own comment, after the agent's latest reply, so no comment text can hide it.
+- A suggestion that keeps the line count shows each changed line in place, old words struck out and new words in bold; added or removed lines show as a diff. Document text is shown literally.
+- **Apply Suggestion** on an open thread edits the file (left unsaved), adds an "Applied the suggestion." comment and resolves the thread. Deleting lines takes their line break. If the text has changed it warns and changes nothing. A second click while the first is running does nothing, and if the review file cannot be updated after the edit, the warning says the source was already edited.
+- **Show Suggestion Diff** opens the file next to the file with the suggestion applied, exactly what Apply would leave. A preview that has expired says so instead of showing an empty file.
+- A suggestion whose text is no longer in the file is marked stale while the thread is open.
+- Agent guide v7 explains how an agent creates a thread with a suggestion, that a thread resolved without the applied comment was declined, and that the source edit stays in the editor until saved. A malformed suggestion, or a `before` that ends in a newline, refuses the review file like any other schema error.
 
 ## [0.1.2]
 

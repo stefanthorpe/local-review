@@ -1,5 +1,5 @@
 ---
-version: 9
+version: 10
 ---
 
 # File-Backed Review Comments - Architecture Design
@@ -160,7 +160,7 @@ store root from Root resolution below.
 | `threads[].line` | integer | 1-based |
 | `threads[].anchor` | string | Trimmed text of the line at creation |
 | `threads[].status` | `open` \| `resolved` | |
-| `threads[].suggestion` | object, optional | `{ "before": string, "after": string }`: a change proposed to the source file. `before` is the exact existing text to replace (whole lines, no trailing newline, non-empty); `after` is the replacement, and an empty string deletes. Anything else is a schema error that names the thread |
+| `threads[].suggestion` | object, optional | `{ "before": string, "after": string }`: a change proposed to the source file. `before` is the exact existing text to replace (whole lines, non-empty, must not end in a newline); `after` is the replacement, and an empty string deletes the lines with their line break. Anything else is a schema error that names the thread |
 | `comments[].id` | string | Unique within the thread |
 | `comments[].author` | string | `user` for comments made in the editor; agent's name otherwise |
 | `comments[].body` | string | Markdown |
@@ -352,6 +352,29 @@ TDD per the RS universal rules.
   deadline; none is a fixed sleep.
 
 ## Changelog
+
+### v10 — 2026-12-14
+
+- Gate fixes to the suggestion feature. The suggestion is its own rendered comment, never text
+  appended to a stored body: it goes directly after the last comment whose author is not `user`
+  (after the first comment when only the user has spoken, alone when the thread has none), and the
+  `suggest-` marker is set only because that comment is rendered. A stale note shows only while
+  the thread is open.
+- When `before` and `after` have the same number of lines, each changed line is shown in wrapping
+  Markdown with the change marked inside it (common leading and trailing words kept as context,
+  differing words struck out and re-shown in bold; about 60 characters of context each side for
+  lines over 200 characters). Otherwise, and for a deletion, the fenced `diff` block stays.
+  Document text is escaped so it cannot act as Markdown or HTML.
+- Deleting lines (`after` is empty) takes the line break with them, or the break before them when
+  they end the file; the diff preview document is built from the same range, so preview and apply
+  agree. Candidates for `before` are tried only at line starts, so the scan is linear. A `before`
+  that ends in a newline is refused by the schema and the self-check; lines split on CRLF, CR or LF.
+- Diff previews are keyed on a random nonce and the path, and an unknown or evicted key shows
+  "Preview expired. Reopen it from the thread." instead of an empty document.
+- Apply is guarded per thread against concurrent calls, reports a refused review file as refused,
+  and says the source was already edited when the review file write fails afterwards. Both commands
+  ignore a call with no thread. Guide v7 covers creating a thread with a suggestion, declined
+  threads, and the edit staying in the editor buffer.
 
 ### v9 — 2026-12-14
 
