@@ -7,8 +7,8 @@ const {
 
 const s = (before, after) => ({ before, after });
 
-test("a changed line count renders a fenced diff: removed lines with - and added lines with +", () => {
-  assert.equal(renderSuggestion(s("a\nb", "c"), false), "```diff\n- a\n- b\n+ c\n```");
+test("a changed block count renders a fenced diff: removed lines with - and added lines with +", () => {
+  assert.equal(renderSuggestion(s("# a\n# b", "# c"), false), "```diff\n- # a\n- # b\n+ # c\n```");
 });
 
 test("an empty after is a deletion: a fenced diff with only removed lines", () => {
@@ -22,15 +22,18 @@ test("the fence is longer than any backtick run in the suggestion", () => {
 });
 
 test("a stale suggestion says so after the diff", () => {
-  const out = renderSuggestion(s("a", "b\nc"), true);
-  assert.match(out, /^```diff\n- a\n\+ b\n\+ c\n```\n\n/);
+  const out = renderSuggestion(s("a", "# b\n# c"), true);
+  assert.match(out, /^```diff\n- a\n\+ # b\n\+ # c\n```\n\n/);
   assert.match(out, /stale/i);
   assert.match(out, /cannot be applied/);
 });
 
 test("a bare carriage return does not hide lines", () => {
-  assert.equal(renderSuggestion(s("a\rb", "c"), false), "```diff\n- a\n- b\n+ c\n```");
-  assert.equal(renderSuggestion(s("a\r\nb", "c"), false), "```diff\n- a\n- b\n+ c\n```");
+  assert.equal(renderSuggestion(s("# a\r# b", "# c"), false), "```diff\n- # a\n- # b\n+ # c\n```");
+  assert.equal(
+    renderSuggestion(s("# a\r\n# b", "# c"), false),
+    "```diff\n- # a\n- # b\n+ # c\n```",
+  );
 });
 
 const PROSE = "the quick brown fox jumps over the lazy dog";
@@ -68,9 +71,143 @@ test("a pure deletion inside a line is marked as removed only", () => {
   assert.equal(renderSuggestion(s("a b c", "a c"), false), "a ~~b~~ c");
 });
 
-test("unchanged lines of a multi-line suggestion are plain context, each its own paragraph", () => {
+test("consecutive prose lines are one paragraph: a line break counts as a space", () => {
   const out = renderSuggestion(s("one\ntwo is here\nthree", "one\ntwo was here\nthree"), false);
-  assert.equal(out, "one\n\ntwo ~~is~~ **was** here\n\nthree");
+  assert.equal(out, "one two ~~is~~ **was** here three");
+});
+
+// Hard-wraps a paragraph the way an agent re-wrapping it would, at about 50 characters.
+const wrap = (text, width = 50) => {
+  const out = [];
+  let current = "";
+  for (const word of text.split(" ")) {
+    if (current && `${current} ${word}`.length > width) {
+      out.push(current);
+      current = word;
+    } else {
+      current = current ? `${current} ${word}` : word;
+    }
+  }
+  return [...out, current].join("\n");
+};
+const PARA =
+  "Users also cannot reach the billing page from the settings menu without first opening the account " +
+  "dialog and choosing the plan tab.";
+
+test("a phrase inserted near the start of a paragraph that re-wraps to more lines marks only the phrase", () => {
+  const before = wrap(PARA, 45);
+  const after = wrap(PARA.replace("Users also", "Users and admins also"), 45);
+  assert.ok(after.split("\n").length > before.split("\n").length, "the paragraph re-wraps");
+  assert.equal(
+    renderSuggestion(s(before, after), false),
+    PARA.replace("Users also", "Users **and admins** also"),
+  );
+});
+
+test("a clause deleted from a paragraph that re-wraps within the same lines marks only the clause", () => {
+  const before = wrap(PARA);
+  const after = wrap(PARA.replace(" from the settings menu", ""));
+  assert.equal(before.split("\n").length, after.split("\n").length);
+  assert.equal(
+    renderSuggestion(s(before, after), false),
+    PARA.replace("page from the settings menu without", "page ~~from the settings menu~~ without"),
+  );
+});
+
+test("two separate one-word edits on one line mark only those two words", () => {
+  const line = "Ask someone to book the room at nine on Tuesday for the whole team.";
+  assert.equal(
+    renderSuggestion(s(line, line.replace("someone", "Priya").replace("whole", "design")), false),
+    "Ask ~~someone~~ **Priya** to book the room at nine on Tuesday for the ~~whole~~ **design** team.",
+  );
+});
+
+test("re-wrapping without a word change marks nothing and falls back to the fence", () => {
+  const out = renderSuggestion(s(wrap(PARA, 45), wrap(PARA, 70)), false);
+  assert.ok(out.startsWith("```diff\n"));
+  assert.doesNotMatch(out, /~~|\*\*/);
+});
+
+test("a list item, a table row and a heading each stay on their own line with their escapes", () => {
+  const before = "# Plan\n- ship the beta\n| a | b |\nplain text here";
+  const after = "# Plan\n- ship the release\n| a | c |\nplain text here";
+  assert.equal(
+    renderSuggestion(s(before, after), false),
+    "\\# Plan\n\n\\- ship the ~~beta~~ **release**\n\n\\| a \\| ~~b~~ **c** \\|\n\nplain text here",
+  );
+});
+
+test("a hard-wrapped list item's continuation lines belong to that item", () => {
+  const before = "- first item runs on\n  to a second line\n- second item";
+  const after = "- first item runs on and on\n  to a second line\n- second item";
+  assert.equal(
+    renderSuggestion(s(before, after), false),
+    "\\- first item runs on **and on** to a second line\n\n\\- second item",
+  );
+});
+
+test("a fenced code line and a block quote keep their own lines", () => {
+  const before = "> quoted words\n```js\nconst a = 1;\n```";
+  const after = "> quoted text\n```js\nconst b = 1;\n```";
+  assert.equal(
+    renderSuggestion(s(before, after), false),
+    "\\> quoted ~~words~~ **text**\n\n\\`\\`\\`js\n\nconst ~~a~~ **b** = 1;\n\n\\`\\`\\`",
+  );
+});
+
+test("a blank line between paragraphs stays a separator", () => {
+  assert.equal(
+    renderSuggestion(s("one two\n\nthree four", "one two\n\nthree five"), false),
+    "one two\n\n\u00a0\n\nthree ~~four~~ **five**",
+  );
+});
+
+test("a change that adds or removes a block falls back to the fence", () => {
+  assert.ok(renderSuggestion(s("a b\nc d", "a b\n\nc d"), false).startsWith("```diff\n"));
+  assert.ok(renderSuggestion(s("- a\n- b", "- a"), false).startsWith("```diff\n"));
+});
+
+test("an indent-only change goes to the fence", () => {
+  assert.ok(
+    renderSuggestion(s("  indented words", "    indented words"), false).startsWith("```diff\n"),
+  );
+  assert.ok(renderSuggestion(s("words here", " words here"), false).startsWith("```diff\n"));
+});
+
+test("a one-line after of only whitespace goes to the fence", () => {
+  assert.equal(renderSuggestion(s("x", "   "), false), "```diff\n- x\n+    \n```");
+  assert.equal(renderSuggestion(s("   ", "x"), false), "```diff\n-    \n+ x\n```");
+});
+
+test("above the token cap the comparison is skipped and the fence is used", () => {
+  const words = (prefix, n) => Array.from({ length: n }, (_, i) => `${prefix}${i}`).join(" ");
+  const started = Date.now();
+  const over = renderSuggestion(s(words("a", 1600), words("b", 1600)), false);
+  assert.ok(over.startsWith("```diff\n"));
+  assert.ok(Date.now() - started < 1000, "the cap did not bound the work");
+  const under = renderSuggestion(s(words("a", 1000), words("b", 1000)), false);
+  assert.ok(under.startsWith("~~"));
+});
+
+test("a long unchanged stretch around a change in a long paragraph is shortened to its edges", () => {
+  const left = Array.from({ length: 40 }, (_, i) => `L${i}`).join(" ");
+  const mid = Array.from({ length: 40 }, (_, i) => `M${i}`).join(" ");
+  const right = Array.from({ length: 40 }, (_, i) => `R${i}`).join(" ");
+  const out = renderSuggestion(
+    s(`${left} x ${mid} y ${right}`, `${left} X ${mid} Y ${right}`),
+    false,
+  );
+  assert.match(
+    out,
+    /^…L\d+ .*L39 ~~x~~ \*\*X\*\* M0 .*M\d+… M\d+ .*M39 ~~y~~ \*\*Y\*\* R0 .*R\d+…$/,
+  );
+  assert.ok(!out.includes("M20"));
+});
+
+test("a single token longer than the context window is cut mid-token, not dropped", () => {
+  const long = "z".repeat(300);
+  const out = renderSuggestion(s(`${long} old ${long}`, `${long} new ${long}`), false);
+  assert.match(out, /^…z{60} ~~old~~ \*\*new\*\* z{60}…$/);
 });
 
 test("a line of 200 characters or fewer is never truncated", () => {
@@ -208,6 +345,25 @@ test("a candidate is tried only at line starts, so a long repetitive line is sca
   assert.ok(Date.now() - started < 1000, "the scan took too long");
 });
 
+test("a multi-line before is found in time linear in the document, not quadratic", () => {
+  const text = "a\n".repeat(100000);
+  const before = `${"a\n".repeat(50000)}b`;
+  const started = Date.now();
+  assert.equal(locateSuggestion(text, s(before, "x"), 0), undefined);
+  assert.ok(Date.now() - started < 1000, "the scan took too long");
+  const hit = `${text}${before}\n`;
+  assert.equal(locateSuggestion(hit, s(before, "x"), 0)?.start, text.length);
+});
+
+test("overlapping candidates and a CRLF document are still matched exactly", () => {
+  assert.equal(locateSuggestion("a\na\na\nb\n", s("a\na\nb", "x"), 0)?.start, 2);
+  assert.equal(locateSuggestion("a\na\na\n", s("a\na", "x"), 2)?.start, 2);
+  assert.equal(locateSuggestion("a\r\na\r\nb\r\n", s("a\na\nb", "x"), 0)?.start, 0);
+  // Every line but the last must end in CRLF in a CRLF document.
+  assert.equal(locateSuggestion("a\r\nb\nc\r\n", s("a\nb\nc", "x"), 0), undefined);
+  assert.equal(locateSuggestion("a\r\nb\r", s("a\nb", "x"), 0), undefined);
+});
+
 test("a pinned line far from the first match still picks the nearest on a large document", () => {
   const text = `${"filler\n".repeat(5000)}foo\n${"filler\n".repeat(5000)}foo\n`;
   assert.equal(locateSuggestion(text, s("foo", "f"), 10000)?.start, text.lastIndexOf("foo"));
@@ -221,4 +377,26 @@ test("a bare carriage return in before is read as a line break", () => {
     end: 3,
     after: "x",
   });
+});
+
+// No Markdown parser is a dependency of this repo, so these assert the exact escaped strings. Each
+// comment names what the parser would otherwise do with the text.
+const shown = (word) =>
+  renderSuggestion(s(`${word} end`, `${word} fin`), false).replace(" ~~end~~ **fin**", "");
+
+test("a bare www address does not become a link: the dot after www is escaped (GFM www autolink)", () => {
+  assert.equal(shown("www.x.com/a_b"), "www\\.x.com/a\\_b");
+  assert.equal(shown("www.x.com/?a=1&b=2"), "www\\.x.com/?a=1\\&b=2");
+  assert.equal(shown("see www.evil.com now"), "see www\\.evil.com now");
+  assert.equal(shown("WWW.Evil.com"), "WWW\\.Evil.com");
+});
+
+test("a bare email address does not become a link: the @ is escaped (GFM email autolink)", () => {
+  assert.equal(shown("first_last@x.com"), "first\\_last\\@x.com");
+  assert.equal(shown("mailto:me@x.com"), "mailto:me\\@x.com");
+});
+
+test("a bare scheme address does not become a link: the colon before // is escaped (GFM URL autolink)", () => {
+  assert.equal(shown("https://x.com/a"), "https\\://x.com/a");
+  assert.equal(shown("ftp://x.com"), "ftp\\://x.com");
 });
