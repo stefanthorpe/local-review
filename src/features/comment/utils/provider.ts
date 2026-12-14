@@ -2,10 +2,17 @@ import * as vscode from "vscode";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { addGitExclude, addReviewIgnore, FileCommentStore } from "./file-store";
 import { isNoRepository, ownGitDir, runGit } from "./git";
 import { repin } from "./anchor";
+import {
+  locateSuggestion,
+  renderSuggestion,
+  suggestionInCode,
+  withStale,
+  type Suggestion,
+} from "./suggestion";
 import { isUnderGitHome, resolveRoot } from "./root";
 import { getEditorFileName } from "../../editor/utils/detector";
 import { formatStandardComment } from "./format";
@@ -24,6 +31,32 @@ const NO_EDITOR = "Open the file in an editor to comment on it.";
 const NOT_LOCAL = "Comments can only be saved for files on this machine.";
 const NOT_IN_REPO =
   "Comments are saved in the git repository that holds the file; this file under ~/git is not in one.";
+const SUGGESTION_SCHEME = "local-review-suggestion";
+// Marks a thread that carries a suggestion. It leads the context value, so the id, which may hold
+// colons, stays the tail that operate() reads and the menus' anchored patterns cannot be spoofed
+// by an id.
+const SUGGESTION_MARKER = "suggest-";
+// Right-hand documents of open suggestion diffs, kept for the content provider.
+const MAX_PREVIEWS = 20;
+const PREVIEW_EXPIRED = "Preview expired. Reopen it from the thread.";
+const SUGGESTION_AUTHOR = "Suggested change";
+// Only the extension's own suggestion comment carries this label; a stored comment never does, so
+// the label, not the author name, tells the real one from an imitation.
+const SUGGESTION_LABEL = "Local Review suggestion";
+// A stored comment whose author name reads as the suggestion's (compared as letters only, after
+// NFKC normalisation and case folding, so spacing, case and invisible characters do not matter) is
+// shown under this name instead, so a review file cannot pass its text off as the suggestion.
+const IMPOSTOR_AUTHOR = `${SUGGESTION_AUTHOR} (stored comment, not from the extension)`;
+const lettersOnly = (name: string) =>
+  name
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[^\p{L}]/gu, "");
+const RESERVED_AUTHOR = lettersOnly(SUGGESTION_AUTHOR);
+const SUGGESTION_UNSHOWN = "_This suggestion could not be shown, so it cannot be applied._";
+const SUGGESTION_CHANGED_WARNING =
+  "This suggestion changed since it was shown. Check it again before applying.";
+const SUGGESTION_UNSHOWN_WARNING = "This suggestion could not be shown, so it cannot be applied.";
 const NOT_STORABLE =
   "Comments are only saved for files in a git repository under ~/git, or under the open folder.";
 
@@ -99,11 +132,40 @@ export const createCommentProvider = (
     }
     return { store, relative: resolved.relative, root: resolved.root };
   };
+  // The rendered suggestion of each thread, by file and thread id. It depends on the suggestion,
+  // the language and whether the document holds it in code or front matter, so a document change
+  // that moves no line across a fence recomputes the stale note alone.
+  const suggestionBodies = new Map<string, { key: string; body: string }>();
+  const renderKey = (suggestion: Suggestion, language: string, inCode: boolean) =>
+    JSON.stringify([suggestion.before, suggestion.after, language, inCode]);
+  // Whether the document holds the suggestion in code or front matter, as the renderer is told.
+  const inCodeOf = (text: string, suggestion: Suggestion, language: string) =>
+    language === "markdown" && suggestionInCode(text, suggestion);
+  const suggestionBody = (
+    id: string,
+    suggestion: Suggestion,
+    language: string,
+    inCode: boolean,
+  ) => {
+    const key = renderKey(suggestion, language, inCode);
+    const cached = suggestionBodies.get(id);
+    if (cached?.key === key) {
+      return cached.body;
+    }
+    const body = renderSuggestion(suggestion, false, language, inCode);
+    suggestionBodies.set(id, { key, body });
+    return body;
+  };
   const clear = (key: string) => {
     for (const thread of threads.get(key)?.values() ?? []) {
       thread.dispose();
     }
     threads.delete(key);
+    for (const id of suggestionBodies.keys()) {
+      if (id.startsWith(`${key}\0`)) {
+        suggestionBodies.delete(id);
+      }
+    }
   };
   const inodeOf = (dir: string) => {
     try {
@@ -194,7 +256,8 @@ export const createCommentProvider = (
     if (!editor || disposed) {
       return;
     }
-    const uri = editor.document.uri;
+    const document = editor.document;
+    const uri = document.uri;
     const info = storeFor(uri);
     if (!info) {
       return;
@@ -224,8 +287,9 @@ export const createCommentProvider = (
       { length: editor.document.lineCount },
       (_, i) => editor.document.lineAt(i).text,
     );
+    const text = lines.join("\n");
     const snapshot = createHash("sha256")
-      .update(JSON.stringify([values, lines]))
+      .update(JSON.stringify([values, lines, document.languageId]))
       .digest("hex");
     if (snapshots.get(key) === snapshot) {
       return;
@@ -237,11 +301,42 @@ export const createCommentProvider = (
       const pinned = repin(item.line, item.anchor, lines);
       const line = Math.max(0, Math.min(lines.length - 1, pinned.line - 1));
       const range = new vscode.Range(line, 0, line, 0);
-      const comments = item.comments.map((c) => ({
+      const comments: vscode.Comment[] = item.comments.map((c) => ({
         body: new vscode.MarkdownString(c.body),
         mode: vscode.CommentMode.Preview,
-        author: { name: c.author },
+        author: { name: lettersOnly(c.author) === RESERVED_AUTHOR ? IMPOSTOR_AUTHOR : c.author },
       }));
+      let applicable = false;
+      if (item.suggestion) {
+        // Its own comment, so no stored body can hide or swallow it: directly after the last
+        // comment that is not the user's, else after the first, else the only one. One
+        // suggestion that cannot be rendered must not stop the other threads of the file, so it
+        // is shown as unshown and carries no marker, which is what makes Apply available.
+        const lastOther = item.comments.map((c) => c.author !== "user").lastIndexOf(true);
+        const at = lastOther >= 0 ? lastOther + 1 : Math.min(1, comments.length);
+        let shown = SUGGESTION_UNSHOWN;
+        try {
+          const stale = item.status === "open" && !locateSuggestion(text, item.suggestion, 0);
+          shown = withStale(
+            suggestionBody(
+              `${key}\0${item.id}`,
+              item.suggestion,
+              document.languageId,
+              inCodeOf(text, item.suggestion, document.languageId),
+            ),
+            stale,
+          );
+          applicable = true;
+        } catch {
+          suggestionBodies.delete(`${key}\0${item.id}`);
+        }
+        comments.splice(at, 0, {
+          body: new vscode.MarkdownString(shown),
+          mode: vscode.CommentMode.Preview,
+          author: { name: SUGGESTION_AUTHOR },
+          label: SUGGESTION_LABEL,
+        });
+      }
       let thread = rendered.get(item.id);
       if (!thread) {
         thread = controller.createCommentThread(uri, range, comments);
@@ -257,7 +352,7 @@ export const createCommentProvider = (
       }
       remaining.delete(item.id);
       thread.label = pinned.outdated ? "Local Review (outdated)" : "Local Review";
-      thread.contextValue = `localReviewThread:${item.status}:${item.id}`;
+      thread.contextValue = `${applicable ? SUGGESTION_MARKER : ""}localReviewThread:${item.status}:${item.id}`;
       thread.state =
         item.status === "resolved"
           ? vscode.CommentThreadState.Resolved
@@ -266,6 +361,7 @@ export const createCommentProvider = (
     for (const id of remaining) {
       rendered.get(id)?.dispose();
       rendered.delete(id);
+      suggestionBodies.delete(`${key}\0${id}`);
     }
     threads.set(key, rendered);
   };
@@ -289,6 +385,8 @@ export const createCommentProvider = (
       }: ${shown}`,
     );
   };
+  const threadId = (thread: vscode.CommentThread) =>
+    thread.contextValue?.replace(/^(?:suggest-)?localReviewThread:(?:open|resolved):/, "");
   const operate = (
     thread: vscode.CommentThread,
     fn: (store: FileCommentStore, file: string, id: string) => void,
@@ -296,7 +394,7 @@ export const createCommentProvider = (
   ) => {
     const uri = thread.uri;
     const info = storeFor(uri);
-    const id = thread.contextValue?.replace(/^localReviewThread:(?:open|resolved):/, "");
+    const id = threadId(thread);
     if (id === thread.contextValue) {
       return;
     }
@@ -322,6 +420,157 @@ export const createCommentProvider = (
       }
     }
   };
+  const refreshOpenEditors = (uri: vscode.Uri) => {
+    for (const editor of vscode.window.visibleTextEditors) {
+      if (editor.document.uri.toString() === uri.toString()) {
+        refreshForEditor(editor);
+      }
+    }
+  };
+  // The text of the suggestion's file as the editor holds it (unsaved edits included), the stored
+  // suggestion and where it would apply, or the reason it cannot.
+  const suggestionTarget = async (thread: vscode.CommentThread) => {
+    const info = storeFor(thread.uri);
+    const id = threadId(thread);
+    if (!info || !id || id === thread.contextValue) {
+      return undefined;
+    }
+    const items = info.store.readThreads(info.relative);
+    if (!items) {
+      void vscode.window.showWarningMessage(
+        "The review file for this file is refused or cannot be read, so the suggestion cannot be applied. Fix the file first; the earlier warning says what is wrong.",
+      );
+      return undefined;
+    }
+    const item = items.find((t) => t.id === id);
+    if (!item?.suggestion) {
+      void vscode.window.showWarningMessage("This thread has no suggestion to apply.");
+      return undefined;
+    }
+    // The menu hides both commands on a thread whose suggestion was not shown; the handlers refuse
+    // it too, so the edit never lands on text the reader was not shown.
+    if (!thread.contextValue?.startsWith(SUGGESTION_MARKER)) {
+      void vscode.window.showWarningMessage(SUGGESTION_UNSHOWN_WARNING);
+      return undefined;
+    }
+    const document = await vscode.workspace.openTextDocument(thread.uri);
+    // What is applied or previewed is what was drawn: the suggestion on disk and the document's
+    // live code classification must match what was last rendered for this thread.
+    const shown = suggestionBodies.get(`${thread.uri.toString()}\0${id}`);
+    if (
+      shown?.key !==
+      renderKey(
+        item.suggestion,
+        document.languageId,
+        inCodeOf(document.getText(), item.suggestion, document.languageId),
+      )
+    ) {
+      void vscode.window.showWarningMessage(SUGGESTION_CHANGED_WARNING);
+      refreshOpenEditors(thread.uri);
+      return undefined;
+    }
+    const match = locateSuggestion(
+      document.getText(),
+      item.suggestion,
+      thread.range?.start.line ?? 0,
+    );
+    if (!match) {
+      void vscode.window.showWarningMessage(
+        "The suggestion was not found in the file; the text it replaces has changed.",
+      );
+      return undefined;
+    }
+    return { info, id, item, document, match };
+  };
+  // Threads whose suggestion is being applied: a second call for the same thread, made while the
+  // first is awaiting VS Code, would otherwise edit the file a second time.
+  const applying = new Set<string>();
+  const applySuggestion = async (thread?: vscode.CommentThread) => {
+    if (!thread) {
+      return;
+    }
+    const key = `${thread.uri.toString()}\n${threadId(thread)}`;
+    if (applying.has(key)) {
+      return;
+    }
+    applying.add(key);
+    try {
+      const target = await suggestionTarget(thread);
+      if (!target) {
+        return;
+      }
+      const { info, id, item, document, match } = target;
+      if (item.status !== "open") {
+        void vscode.window.showWarningMessage("Reopen the thread before applying its suggestion.");
+        return;
+      }
+      const from = document.positionAt(match.start);
+      const to = document.positionAt(match.end);
+      const edit = new vscode.WorkspaceEdit();
+      edit.replace(
+        thread.uri,
+        new vscode.Range(from.line, from.character, to.line, to.character),
+        match.after,
+      );
+      if (!(await vscode.workspace.applyEdit(edit))) {
+        void vscode.window.showWarningMessage(
+          "VS Code refused the edit; the suggestion was not applied.",
+        );
+        return;
+      }
+      // The edit stays unsaved in the editor like any other edit.
+      try {
+        info.store.applySuggestion(info.relative, id);
+      } catch (error) {
+        void vscode.window.showWarningMessage(
+          `The source file was already edited, but the review file could not be updated: ${error}`,
+        );
+        return;
+      }
+      refreshOpenEditors(thread.uri);
+    } catch (error) {
+      void vscode.window.showWarningMessage(String(error));
+    } finally {
+      applying.delete(key);
+    }
+  };
+  // Right-hand documents of suggestion diffs, each under a random nonce and bound to the path it
+  // was issued for.
+  const previews = new Map<string, { path: string; text: string }>();
+  const showSuggestionDiff = async (thread?: vscode.CommentThread) => {
+    if (!thread) {
+      return;
+    }
+    try {
+      const target = await suggestionTarget(thread);
+      if (!target) {
+        return;
+      }
+      const { document, match } = target;
+      const text = document.getText();
+      const key = randomBytes(16).toString("hex");
+      previews.set(key, {
+        path: thread.uri.path,
+        text: text.slice(0, match.start) + match.after + text.slice(match.end),
+      });
+      if (previews.size > MAX_PREVIEWS) {
+        previews.delete(previews.keys().next().value as string);
+      }
+      const right = vscode.Uri.from({
+        scheme: SUGGESTION_SCHEME,
+        path: thread.uri.path,
+        query: key,
+      });
+      await vscode.commands.executeCommand(
+        "vscode.diff",
+        thread.uri,
+        right,
+        `${path.basename(thread.uri.fsPath)} (suggested change)`,
+      );
+    } catch (error) {
+      void vscode.window.showWarningMessage(String(error));
+    }
+  };
   if (registerCommands) {
     register(
       vscode.commands.registerCommand("localReview.deleteComment", (thread: vscode.CommentThread) =>
@@ -333,6 +582,14 @@ export const createCommentProvider = (
       vscode.commands.registerCommand("localReview.reopen", (thread: vscode.CommentThread) =>
         operate(thread, (s, f, id) => s.reopen(f, id)),
       ),
+      vscode.commands.registerCommand("localReview.applySuggestion", applySuggestion),
+      vscode.commands.registerCommand("localReview.showSuggestionDiff", showSuggestionDiff),
+      vscode.workspace.registerTextDocumentContentProvider(SUGGESTION_SCHEME, {
+        provideTextDocumentContent: (uri) => {
+          const preview = previews.get(uri.query);
+          return preview && preview.path === uri.path ? preview.text : PREVIEW_EXPIRED;
+        },
+      }),
       vscode.commands.registerCommand("localReview.add", (reply: vscode.CommentReply) =>
         submitReply(reply),
       ),

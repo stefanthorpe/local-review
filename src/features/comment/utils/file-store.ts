@@ -1,6 +1,7 @@
 import * as fs from "node:fs";
 import * as path from "node:path";
 import { randomBytes } from "node:crypto";
+import type { Suggestion } from "./suggestion";
 
 interface ReviewComment {
   id: string;
@@ -15,6 +16,7 @@ interface ReviewThread {
   anchor: string;
   status: "open" | "resolved";
   comments: ReviewComment[];
+  suggestion?: Suggestion;
   [key: string]: unknown;
 }
 interface ReviewFile {
@@ -35,6 +37,12 @@ export const needsAgent = (thread: { status: string; comments: { author?: string
 // are ordinary paths.
 const UNSAFE_PATH = /[\p{Cc}\p{Zl}\p{Zp}\p{Cf}`$;&|<>"\\]/u;
 export const isSafePath = (value: string) => !UNSAFE_PATH.test(value);
+const SUGGESTION_PROBLEM =
+  "suggestion must be an object with string before and after, and a non-empty before";
+const BEFORE_NEWLINE_PROBLEM = "suggestion before must not end in a newline";
+const NO_CHANGE_PROBLEM =
+  "suggestion after must differ from before (line endings alone do not count)";
+const unixLineEndings = (text: string) => text.replace(/\r\n?/g, "\n");
 const show = (value: unknown) => JSON.stringify(value)?.slice(0, 80);
 // The first reason a review file is refused, naming the thread index so it can be fixed.
 const schemaProblem = (data: ReviewFile, file: string): string | undefined => {
@@ -81,6 +89,24 @@ const schemaProblem = (data: ReviewFile, file: string): string | undefined => {
         typeof c.at !== "string"
       ) {
         return `${at} (${t.id}) comment ${j} needs string id, author, body and at`;
+      }
+    }
+    if (Object.hasOwn(t, "suggestion")) {
+      const g = t.suggestion as Partial<Suggestion> | null;
+      if (
+        !g ||
+        typeof g !== "object" ||
+        typeof g.before !== "string" ||
+        typeof g.after !== "string" ||
+        !g.before
+      ) {
+        return `${at} (${t.id}) ${SUGGESTION_PROBLEM}`;
+      }
+      if (g.before.endsWith("\n") || g.before.endsWith("\r")) {
+        return `${at} (${t.id}) ${BEFORE_NEWLINE_PROBLEM}`;
+      }
+      if (unixLineEndings(g.after) === unixLineEndings(g.before)) {
+        return `${at} (${t.id}) ${NO_CHANGE_PROBLEM}`;
       }
     }
   }
@@ -179,10 +205,17 @@ const SELF_CHECK = [
   "if(!s(t.anchor))bad(a+' anchor must be a string');",
   "if(t.status!=='open'&&t.status!=='resolved')bad(a+' status must be open or resolved');",
   "if(!Array.isArray(t.comments))bad(a+' comments must be an array');",
-  "t.comments.forEach((c,j)=>{if(!c||!s(c.id)||!s(c.author)||!s(c.body)||!s(c.at))bad(a+' comment '+j+' needs string id, author, body and at')})});",
+  "t.comments.forEach((c,j)=>{if(!c||!s(c.id)||!s(c.author)||!s(c.body)||!s(c.at))bad(a+' comment '+j+' needs string id, author, body and at')});",
+  "if(Object.hasOwn(t,'suggestion')){const g=t.suggestion;if(!g||typeof g!=='object'||!s(g.before)||!s(g.after)||!g.before)bad(a+' " +
+    SUGGESTION_PROBLEM +
+    "');if(g.before.endsWith(String.fromCharCode(10))||g.before.endsWith(String.fromCharCode(13)))bad(a+' " +
+    BEFORE_NEWLINE_PROBLEM +
+    "');const n=x=>x.split(String.fromCharCode(13,10)).join(String.fromCharCode(10)).split(String.fromCharCode(13)).join(String.fromCharCode(10));if(n(g.after)===n(g.before))bad(a+' " +
+    NO_CHANGE_PROBLEM +
+    "')}});",
   "console.log('ok')",
 ].join("");
-const guide = `<!-- local-review guide v5 -->
+const guide = `<!-- local-review guide v9 -->
 # Local Review agent guide
 
 The .local-review folder is hidden and usually gitignored, so default search may miss it.
@@ -213,6 +246,29 @@ and the file must be UTF-8 without a BOM. Thread ids must be unique within a fil
 \`^[A-Za-z0-9_:.-]{1,64}$\`; one bad id, or any other schema error, makes the extension refuse the whole file.
 \`line\` is where the comment was made and goes stale as code changes: locate the code by its
 \`anchor\` text near that line. Do not change \`line\` or \`anchor\`.
+A thread may carry an optional \`suggestion\` object, \`{"before":"...","after":"..."}\`, a change you propose to the source file.
+\`before\` is the exact existing text to replace: one or more whole lines, non-empty, and it must not end in a newline.
+\`after\` is the replacement and must differ from \`before\`; an empty string deletes the lines together with their line break.
+Send only the lines that change, as whole lines. You may re-wrap a paragraph: in a Markdown document the extension compares word by word and marks only the words that changed.
+Any other file, and any change that touches spacing other than a soft wrap (tabs, runs of spaces, trailing spaces, indentation, line endings), is shown as a plain diff block.
+Both must be strings, or the extension refuses the file. An \`after\` that differs from \`before\` only in line endings is refused too (line endings alone do not count).
+The extension shows the suggestion itself, as its own comment in the thread, so do not write a diff into a comment body.
+The user can apply it from the thread. That edits the source file, adds a "user" comment "Applied the suggestion." and resolves the thread.
+Leave the source file alone: do not make the change yourself. A thread resolved without that "Applied the suggestion." comment
+was declined; the user did not want the change, and you must not make it yourself.
+The review file is written at once when the user applies a suggestion, but the source edit sits in the user's editor buffer
+until it is saved (or is saved at once with auto-save), and undo in the editor does not reopen the thread.
+You may create a thread to propose a change: add a thread object with a unique \`id\`, a 1-based \`line\`, an \`anchor\` that is
+that line's text, status "open", the reason as the first comment, and a \`suggestion\`. Example thread, to add to "threads":
+\`\`\`json
+{
+  "id": "t_9c31", "line": 7, "anchor": "The product will probably launch in Q3.", "status": "open",
+  "comments": [
+    { "id": "c_01", "author": "claude", "body": "Say when: the plan fixes the date.", "at": "2026-10-28T14:10:00Z" }
+  ],
+  "suggestion": { "before": "The product will probably launch in Q3.", "after": "The product launches on 14 September." }
+}
+\`\`\`
 Resolve by setting status to "resolved" once the requested change is made; agents may resolve their own fixes.
 Reopen by setting status to "open". Delete only when the user asks: remove the thread object,
 and delete the file if it was the last thread. Re-read the file immediately before writing it
@@ -451,6 +507,19 @@ export class FileCommentStore {
   }
   resolve(file: string, threadId: string): void {
     this.change(file, threadId, (t) => {
+      t.status = "resolved";
+    });
+  }
+  // Records that the user applied the thread's suggestion: one write, so a reader never sees the
+  // comment without the resolved status.
+  applySuggestion(file: string, threadId: string): void {
+    this.change(file, threadId, (t) => {
+      t.comments.push({
+        id: id("c"),
+        author: "user",
+        body: "Applied the suggestion.",
+        at: new Date().toISOString(),
+      });
       t.status = "resolved";
     });
   }

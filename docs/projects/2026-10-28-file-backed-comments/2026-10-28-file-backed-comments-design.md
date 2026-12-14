@@ -1,5 +1,5 @@
 ---
-version: 8
+version: 15
 ---
 
 # File-Backed Review Comments - Architecture Design
@@ -160,6 +160,7 @@ store root from Root resolution below.
 | `threads[].line` | integer | 1-based |
 | `threads[].anchor` | string | Trimmed text of the line at creation |
 | `threads[].status` | `open` \| `resolved` | |
+| `threads[].suggestion` | object, optional | `{ "before": string, "after": string }`: a change proposed to the source file. `before` is the exact existing text to replace (whole lines, non-empty, must not end in a newline); `after` is the replacement, must differ from `before`, and an empty string deletes the lines with their line break. Anything else is a schema error that names the thread |
 | `comments[].id` | string | Unique within the thread |
 | `comments[].author` | string | `user` for comments made in the editor; agent's name otherwise |
 | `comments[].body` | string | Markdown |
@@ -351,6 +352,116 @@ TDD per the RS universal rules.
   deadline; none is a fixed sleep.
 
 ## Changelog
+
+### v15 — 2026-12-14
+
+- Marker stripping may only add marks: code lines are the union of four readings of the fences (list and quote markers stripped or kept, each lenient or strict), so a marker-prefixed fence line inside a real code block cannot close it for the others. Code detection marks the union of several readings of the fences and errs towards the plain diff block; it is not a Markdown parser, some shapes are still misread (for example a fence left unclosed inside a list item), and Show Suggestion Diff always shows the true change.
+- Apply and Show Suggestion Diff act only on what was shown: the suggestion read from disk and the document's live code classification are compared with what was last rendered for the thread; if either differs, nothing is edited, the thread is refreshed and the user is warned. A thread with nothing rendered is refused the same way.
+
+### v14 — 2026-12-14
+
+- Fences are read through block-quote and list markers, under a lenient and a strict (CommonMark) reading whose marks are united, and front matter may close with `...` or follow a byte-order mark or blank lines.
+
+### v13 — 2026-12-14
+
+- Code blocks and front matter inside a Markdown document get the plain diff block: the provider marks fenced and front-matter lines and passes that to the renderer (part of the render cache key) when any whole-line occurrence of `before` touches one. Apply and Show Suggestion Diff refuse a thread whose suggestion was not shown. A setext underline of any length and a thematic break with inner spaces never join, and a `key: value` line is its own block only when no paragraph or list item is open.
+
+### v12 — 2026-12-14
+
+- The word view is used only when it is lossless; otherwise the fenced `diff` block is. One rule
+  with one integrity check replaces the earlier special cases. The word view is offered for
+  Markdown documents only (the provider passes the document's language), so every other language
+  always gets the fenced block. Inside Markdown the only difference the view may swallow is a soft
+  wrap: one line break (with a list item's content indent) exchanged for one space. Tabs, runs of
+  spaces, trailing spaces, a hard break (two trailing spaces or a trailing backslash), a changed
+  continuation indent, a carriage return, Unicode line or space separators and zero-width or other
+  invisible characters send the whole suggestion to the fence, and so do front matter (`key: value`
+  lines), HTML, link definitions, fenced and indented code, which are never joined. After the runs
+  are built, the view's before (unchanged plus removed words) and after (unchanged plus added
+  words) are rebuilt and each is compared with the real string with only its soft wraps
+  normalised; any difference returns the fence. A property test feeds random pairs from an
+  alphabet of spaces, tabs, double and trailing spaces, backslash line ends, CRLF, U+2028, U+200B,
+  list markers and indents, and asserts both rebuilds and that no other language gets the view.
+- The schema and the self-check also refuse an `after` equal to `before` once line endings are
+  normalised. Guide v9 says the word view is for Markdown documents and other files get the plain
+  diff block.
+- The extension's own suggestion comment carries `vscode.Comment.label`, which no stored comment
+  ever has. A stored author that matches the reserved name after NFKC normalisation, case folding
+  and removing everything but letters is renamed, so spacing, case and invisible characters no
+  longer pass.
+- The rendered suggestion is cached per thread (it depends only on `before`, `after` and the
+  language); a document change recomputes the stale flag alone. One thread whose rendering throws
+  is shown as "could not be shown", with no `suggest-` marker so it cannot be applied, and does
+  not stop the other threads of the file. The longest backtick run is found with a loop, not
+  `Math.max(...runs)`, which threw for about 130,000 runs.
+- A heavy rewrite reads as one `~~old~~ **new**` pair: an unchanged run of two words or fewer
+  between two changes is folded into both sides. The fenced block shows lines the two sides share
+  at the start and the end as context with a two-space prefix.
+
+### v11 — 2026-12-14
+
+- The in-line view compares the whole suggestion word by word (longest common subsequence over
+  words, no dependency) instead of line by line. Consecutive prose lines are one paragraph, so a
+  line break counts as a space and re-wrapping alone marks nothing; the paragraph is shown as one
+  wrapping Markdown paragraph with adjacent removed words in one `~~run~~` and adjacent added words
+  in one `**run**`. List items (with their continuation lines), table rows, headings, block quotes,
+  fenced-code lines, blank lines and indented lines each stay on their own line with their
+  line-start escapes. A change that adds or removes a block, changes an indent or the spacing
+  between words, differs only in whitespace, has a whitespace-only side, or is a deletion keeps the
+  fenced `diff` block. The comparison is skipped for more than 1500 differing words on a side (after
+  trimming the common start and end), which bounds it to a few tens of milliseconds. A paragraph of
+  200 characters or fewer is never shortened; a longer one keeps about 60 characters of unchanged
+  text each side of a change, a stretch between two changes keeps both ends, and a single word
+  longer than that window is cut mid-word with the ellipsis.
+- The search for `before` is a line-by-line Knuth-Morris-Pratt scan, linear in the document plus
+  `before` (a 100 KB document against a 50 KB `before` took 5.8 s before). CRLF documents keep their
+  rule: every matched line but the last must end in CRLF.
+- Document text cannot become a live link: besides the URL scheme colon, the dot after `www` and
+  every `@` are escaped, which defeats the GFM `www.` and email autolinks.
+- A stored comment whose author is the extension's own `Suggested change` is shown under another
+  name that says it is a stored comment, so a review file cannot pass text off as the suggestion.
+- The schema and the self-check refuse a suggestion whose `after` equals its `before`, naming the
+  thread. Guide v8 tells an agent to send only the lines that change, as whole lines, and that it
+  may re-wrap a paragraph.
+
+### v10 — 2026-12-14
+
+- Gate fixes to the suggestion feature. The suggestion is its own rendered comment, never text
+  appended to a stored body: it goes directly after the last comment whose author is not `user`
+  (after the first comment when only the user has spoken, alone when the thread has none), and the
+  `suggest-` marker is set only because that comment is rendered. A stale note shows only while
+  the thread is open.
+- When `before` and `after` have the same number of lines, each changed line is shown in wrapping
+  Markdown with the change marked inside it (common leading and trailing words kept as context,
+  differing words struck out and re-shown in bold; about 60 characters of context each side for
+  lines over 200 characters). Otherwise, and for a deletion, the fenced `diff` block stays.
+  Document text is escaped so it cannot act as Markdown or HTML.
+- Deleting lines (`after` is empty) takes the line break with them, or the break before them when
+  they end the file; the diff preview document is built from the same range, so preview and apply
+  agree. Candidates for `before` are tried only at line starts, so the scan is linear. A `before`
+  that ends in a newline is refused by the schema and the self-check; lines split on CRLF, CR or LF.
+- Diff previews are keyed on a random nonce and the path, and an unknown or evicted key shows
+  "Preview expired. Reopen it from the thread." instead of an empty document.
+- Apply is guarded per thread against concurrent calls, reports a refused review file as refused,
+  and says the source was already edited when the review file write fails afterwards. Both commands
+  ignore a call with no thread. Guide v7 covers creating a thread with a suggestion, declined
+  threads, and the edit staying in the editor buffer.
+
+### v9 — 2026-12-14
+
+- A thread may carry an optional `suggestion` (`before`, `after`). The extension renders it as a
+  fenced `diff` block after the first comment, built from the field; the stored body is untouched.
+  A `before` no longer found in the document is shown as stale and cannot be applied. The schema
+  rule is mirrored in the agent guide's self-check (guide v6).
+- Two thread title-bar commands, shown only on an open thread with a suggestion. **Apply Suggestion**
+  replaces `before` with `after` through a `WorkspaceEdit` at the occurrence nearest the thread's
+  pinned line, leaves the edit unsaved, appends a `user` comment `Applied the suggestion.` and
+  resolves the thread; if `before` is not found it changes nothing and warns. **Show Suggestion
+  Diff** opens the diff editor with the current file against a read-only virtual document with the
+  suggestion applied.
+- A thread with a suggestion has the context value `suggest-localReviewThread:<status>:<id>`. The
+  marker leads so the id, which may hold colons, stays the tail; the menu patterns for the
+  suggestion commands are anchored.
 
 ### v8 — 2026-10-30
 
