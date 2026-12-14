@@ -34,6 +34,9 @@ const SUGGESTION_MARKER = "suggest-";
 const MAX_PREVIEWS = 20;
 const PREVIEW_EXPIRED = "Preview expired. Reopen it from the thread.";
 const SUGGESTION_AUTHOR = "Suggested change";
+// A stored comment that carries the suggestion's own author name is shown under this one instead,
+// so a review file cannot pass its text off as the extension's suggestion.
+const IMPOSTOR_AUTHOR = `${SUGGESTION_AUTHOR} (stored comment, not from the extension)`;
 const NOT_STORABLE =
   "Comments are only saved for files in a git repository under ~/git, or under the open folder.";
 
@@ -251,7 +254,7 @@ export const createCommentProvider = (
       const comments = item.comments.map((c) => ({
         body: new vscode.MarkdownString(c.body),
         mode: vscode.CommentMode.Preview,
-        author: { name: c.author },
+        author: { name: c.author === SUGGESTION_AUTHOR ? IMPOSTOR_AUTHOR : c.author },
       }));
       if (item.suggestion) {
         // Its own comment, so no stored body can hide or swallow it: directly after the last

@@ -232,7 +232,7 @@ test("every review write installs or upgrades the guide without following symlin
     const store = new FileCommentStore(root, (message) => warnings.push(message));
     const thread = store.addThread("a", 1, "a", "a");
     const guide = path.join(root, ".local-review/README.md");
-    assert.match(fs.readFileSync(guide, "utf8"), /<!-- local-review guide v7 -->/);
+    assert.match(fs.readFileSync(guide, "utf8"), /<!-- local-review guide v8 -->/);
     fs.writeFileSync(guide, "old guide");
     store.reply("a", thread.id, "agent", "reply");
     assert.match(fs.readFileSync(guide, "utf8"), /find \.local-review -name '\*\.review\.json'/);
@@ -852,6 +852,7 @@ test("a malformed suggestion refuses the whole file, naming the thread, in the s
     ["before ends in a newline", { before: "x\n", after: "y" }],
     ["before ends in a CRLF", { before: "x\r\n", after: "y" }],
     ["before ends in a bare CR", { before: "x\r", after: "y" }],
+    ["after equals before", { before: "same\ntext", after: "same\ntext" }],
     ["not an object", "x"],
     ["null", null],
     ["an array", ["x", "y"]],
@@ -888,12 +889,12 @@ test("applying a suggestion appends a user comment and resolves in one write", (
   });
 });
 
-test("the guide is v7 and tells an agent how to open a thread with a suggestion", () => {
+test("the guide is v8 and tells an agent how to open a thread with a suggestion", () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "review-"));
   try {
     new FileCommentStore(root).addThread("a", 1, "a", "a");
     const guide = fs.readFileSync(path.join(root, ".local-review/README.md"), "utf8");
-    assert.match(guide, /^<!-- local-review guide v7 -->/);
+    assert.match(guide, /^<!-- local-review guide v8 -->/);
     assert.match(guide, /may create a thread/);
     assert.match(guide, /1-based/);
     assert.match(guide, /reason as the first comment/);
@@ -924,6 +925,20 @@ test("the guide says a thread resolved without the applied comment was declined"
     assert.match(guide, /do not make the change yourself/i);
     assert.match(guide, /editor buffer/);
     assert.match(guide, /undo in the editor does not reopen the thread/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the guide tells an agent to send only the changed whole lines and allows re-wrapping", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "review-"));
+  try {
+    new FileCommentStore(root).addThread("a", 1, "a", "a");
+    const guide = fs.readFileSync(path.join(root, ".local-review/README.md"), "utf8");
+    assert.match(guide, /only the lines that change/);
+    assert.match(guide, /re-wrap a paragraph/);
+    assert.match(guide, /marks only the words that changed/);
+    assert.match(guide, /must differ from `before`/);
   } finally {
     fs.rmSync(root, { recursive: true, force: true });
   }

@@ -40,6 +40,7 @@ export const isSafePath = (value: string) => !UNSAFE_PATH.test(value);
 const SUGGESTION_PROBLEM =
   "suggestion must be an object with string before and after, and a non-empty before";
 const BEFORE_NEWLINE_PROBLEM = "suggestion before must not end in a newline";
+const NO_CHANGE_PROBLEM = "suggestion after must differ from before";
 const show = (value: unknown) => JSON.stringify(value)?.slice(0, 80);
 // The first reason a review file is refused, naming the thread index so it can be fixed.
 const schemaProblem = (data: ReviewFile, file: string): string | undefined => {
@@ -101,6 +102,9 @@ const schemaProblem = (data: ReviewFile, file: string): string | undefined => {
       }
       if (g.before.endsWith("\n") || g.before.endsWith("\r")) {
         return `${at} (${t.id}) ${BEFORE_NEWLINE_PROBLEM}`;
+      }
+      if (g.after === g.before) {
+        return `${at} (${t.id}) ${NO_CHANGE_PROBLEM}`;
       }
     }
   }
@@ -204,10 +208,12 @@ const SELF_CHECK = [
     SUGGESTION_PROBLEM +
     "');if(g.before.endsWith(String.fromCharCode(10))||g.before.endsWith(String.fromCharCode(13)))bad(a+' " +
     BEFORE_NEWLINE_PROBLEM +
+    "');if(g.after===g.before)bad(a+' " +
+    NO_CHANGE_PROBLEM +
     "')}});",
   "console.log('ok')",
 ].join("");
-const guide = `<!-- local-review guide v7 -->
+const guide = `<!-- local-review guide v8 -->
 # Local Review agent guide
 
 The .local-review folder is hidden and usually gitignored, so default search may miss it.
@@ -240,7 +246,8 @@ and the file must be UTF-8 without a BOM. Thread ids must be unique within a fil
 \`anchor\` text near that line. Do not change \`line\` or \`anchor\`.
 A thread may carry an optional \`suggestion\` object, \`{"before":"...","after":"..."}\`, a change you propose to the source file.
 \`before\` is the exact existing text to replace: one or more whole lines, non-empty, and it must not end in a newline.
-\`after\` is the replacement; an empty string deletes the lines together with their line break.
+\`after\` is the replacement and must differ from \`before\`; an empty string deletes the lines together with their line break.
+Send only the lines that change, as whole lines. You may re-wrap a paragraph: the extension compares word by word and marks only the words that changed.
 Both must be strings, or the extension refuses the file.
 The extension shows the suggestion itself, as its own comment in the thread, so do not write a diff into a comment body.
 The user can apply it from the thread. That edits the source file, adds a "user" comment "Applied the suggestion." and resolves the thread.

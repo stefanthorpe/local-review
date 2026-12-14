@@ -34,11 +34,11 @@ const suggestionOf = (rendered) => rendered.comments.filter((c) => c.author.name
 test("the suggestion is its own comment after the first one, and the stored body is untouched", async () => {
   await withProvider(
     async (ctx) => {
-      const { rendered } = seed(ctx, { before: "foo", after: "bar\nbaz" });
+      const { rendered } = seed(ctx, { before: "foo", after: "# bar\n# baz" });
       assert.equal(rendered.comments.length, 2);
       assert.equal(rendered.comments[0].body.value, "rename this");
       assert.equal(rendered.comments[1].author.name, SUGGESTED);
-      assert.equal(rendered.comments[1].body.value, "```diff\n- foo\n+ bar\n+ baz\n```");
+      assert.equal(rendered.comments[1].body.value, "```diff\n- foo\n+ # bar\n+ # baz\n```");
       assert.equal(ctx.store.listForFile("sub/a")[0].comments[0].body, "rename this");
       assert.equal(rendered.contextValue, "suggest-localReviewThread:open:t_s1");
     },
@@ -61,7 +61,7 @@ test("a thread with a suggestion and no comments shows the diff and has the mark
     async (ctx) => {
       const { rendered } = seed(
         ctx,
-        { before: "foo", after: "bar\nbaz" },
+        { before: "foo", after: "# bar\n# baz" },
         2,
         "foo",
         "t_s1",
@@ -83,7 +83,7 @@ test("a first body that opens an HTML comment cannot hide the suggestion", async
     async (ctx) => {
       const { rendered } = seed(
         ctx,
-        { before: "foo", after: "bar\nbaz" },
+        { before: "foo", after: "# bar\n# baz" },
         2,
         "foo",
         "t_s1",
@@ -94,7 +94,7 @@ test("a first body that opens an HTML comment cannot hide the suggestion", async
       assert.equal(rendered.comments.length, 2);
       assert.equal(rendered.comments[0].body.value, "rename this <!--");
       assert.notEqual(rendered.comments[0], rendered.comments[1]);
-      assert.equal(rendered.comments[1].body.value, "```diff\n- foo\n+ bar\n+ baz\n```");
+      assert.equal(rendered.comments[1].body.value, "```diff\n- foo\n+ # bar\n+ # baz\n```");
       assert.doesNotMatch(rendered.comments[1].body.value, /<!--/);
     },
     { text: TEXT },
@@ -534,6 +534,23 @@ test("both commands do nothing when invoked with no thread", async () => {
       assert.equal(ctx.edits.length, 0);
       assert.equal(ctx.diffs.length, 0);
       assert.deepEqual(ctx.warnings, []);
+    },
+    { text: TEXT },
+  );
+});
+
+test("a stored comment cannot pass as the extension's suggestion comment", async () => {
+  await withProvider(
+    async (ctx) => {
+      const { rendered } = seed(ctx, { before: "foo", after: "bar" }, 2, "foo", "t_s1", (t) =>
+        t.comments.push(at(SUGGESTED, "```diff\n- foo\n+ evil\n```")),
+      );
+      assert.equal(suggestionOf(rendered).length, 1);
+      assert.equal(suggestionOf(rendered)[0].body.value, "~~foo~~ **bar**");
+      const forged = rendered.comments.filter((c) => c.body.value.includes("evil"));
+      assert.equal(forged.length, 1);
+      assert.notEqual(forged[0].author.name, SUGGESTED);
+      assert.match(forged[0].author.name, /stored comment/i);
     },
     { text: TEXT },
   );
