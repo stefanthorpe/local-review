@@ -859,3 +859,83 @@ test("an unclosed fence runs to the end of the document, and a stale suggestion 
     { text: "# Checks\n\nother\n", languageId: "markdown" },
   );
 });
+
+test("a fence opened on a list-marker line gets the fenced diff", async () => {
+  const cases = [
+    [
+      "Steps:\n\n1. ```sh\n   set -e\n   cd build\n   ```\n\nDone.\n",
+      "1. ```sh\n   set -e\n   cd build",
+      "1. ```sh\n   set -e cd dist",
+    ],
+    [
+      "Notes:\n\n- ```sh\n  make clean\n  make all\n  ```\n",
+      "- ```sh\n  make clean\n  make all",
+      "- ```sh make clean\n  make everything",
+    ],
+  ];
+  for (const [text, before, after] of cases) {
+    await withProvider(
+      async (ctx) => {
+        assert.match(bodyOf(ctx, 3, before.split("\n")[0], { before, after }), /^`{3,}diff\n/);
+      },
+      { text, languageId: "markdown" },
+    );
+  }
+});
+
+test("a line that only looks like a fence does not unmark the real code block", async () => {
+  const docs = [
+    "```markdown\n1. Step\n\n    ```js\n    run();\n    ```\n\n// validate input\nvalidate(input);\n```\n",
+    "```npm test``` runs the suite.\n\n```\n// validate input\nvalidate(input);\n```\n",
+    "Write a fence like this:\n\n    ```\n    code\n\n```\n// validate input\nvalidate(input);\n```\n",
+  ];
+  for (const text of docs) {
+    const line = text.split("\n").indexOf("// validate input") + 1;
+    await withProvider(
+      async (ctx) => {
+        assert.match(bodyOf(ctx, line, "// validate input", VALIDATE), /^`{3,}diff\n/, text);
+      },
+      { text, languageId: "markdown" },
+    );
+  }
+});
+
+test("front matter closed by ... or preceded by a BOM or blank lines gets the fenced diff", async () => {
+  const before = "- name: Sam\n  role: lead";
+  const suggestion = { before, after: "- name: Sam role: owner" };
+  for (const text of [
+    "---\nauthors:\n- name: Sam\n  role: lead\n...\n",
+    "﻿---\nauthors:\n- name: Sam\n  role: lead\n---\n",
+    "\n\n---\nauthors:\n- name: Sam\n  role: lead\n---\n",
+  ]) {
+    const line = text.split("\n").indexOf("- name: Sam") + 1;
+    await withProvider(
+      async (ctx) => {
+        assert.match(bodyOf(ctx, line, "- name: Sam", suggestion), /^`{3,}diff\n/, text);
+      },
+      { text, languageId: "markdown" },
+    );
+  }
+});
+
+test("prose around two fenced blocks and front matter is not marked as code", async () => {
+  const text =
+    "---\ntitle: Plan\n---\n\nIntro paragraph one\nand its wrap.\n\n```js\nrun();\n```\n\nMiddle paragraph one\nand its wrap.\n\n```sh\nmake\n```\n\nClosing paragraph one\nand its wrap.\n";
+  for (const [before, after] of [
+    ["Intro paragraph one\nand its wrap.", "Intro paragraph two and its wrap."],
+    ["Middle paragraph one\nand its wrap.", "Middle paragraph two and its wrap."],
+    ["Closing paragraph one\nand its wrap.", "Closing paragraph two and its wrap."],
+  ]) {
+    await withProvider(
+      async (ctx) => {
+        const line = text.split("\n").indexOf(before.split("\n")[0]) + 1;
+        assert.doesNotMatch(
+          bodyOf(ctx, line, before.split("\n")[0], { before, after }),
+          /^`{3,}diff\n/,
+          before,
+        );
+      },
+      { text, languageId: "markdown" },
+    );
+  }
+});

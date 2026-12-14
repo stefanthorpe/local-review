@@ -1,5 +1,5 @@
 ---
-version: 13
+version: 14
 ---
 
 # File-Backed Review Comments - Architecture Design
@@ -352,6 +352,10 @@ TDD per the RS universal rules.
   deadline; none is a fixed sleep.
 
 ## Changelog
+
+### v14 — 2026-12-14
+
+- Code detection over-marks: a line wrongly marked only costs the word view, a line wrongly left unmarked can hide a change Apply writes. Fences are read through block-quote and list markers, under a lenient and a strict (CommonMark) reading whose marks are united, and front matter may close with `...` or follow a byte-order mark or blank lines.
 
 ### v13 — 2026-12-14
 

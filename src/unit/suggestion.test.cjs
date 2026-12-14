@@ -3,6 +3,7 @@ const assert = require("node:assert/strict");
 const {
   locateSuggestion,
   renderSuggestion: render,
+  suggestionInCode,
 } = require("../../out/features/comment/utils/suggestion");
 
 // The word view is for Markdown documents only, so the tests below render as Markdown unless a
@@ -691,4 +692,88 @@ test("a key line inside an open paragraph or list item stays in it; a key block 
   assert.ok(
     FENCED.test(renderSuggestion(s("title: Plan\nversion: 1", "title: Plan version: 2"), false)),
   );
+});
+
+test("a fence opened on a list-marker or block-quote line is code to the classifier too", () => {
+  for (const [before, after] of [
+    ["1. ```sh\n   set -e\n   cd build", "1. ```sh\n   set -e cd dist"],
+    ["- ```sh\n  make clean\n  make all", "- ```sh make clean\n  make everything"],
+    ["> ```sh\n> set -e\n> cd build", "> ```sh\n> set -e cd dist"],
+    ["- > ```sh\n  > set -e\n  > cd build", "- > ```sh\n  > set -e cd dist"],
+  ]) {
+    assert.ok(FENCED.test(renderSuggestion(s(before, after), false)), before);
+  }
+});
+
+// Plain reference readings of "which lines are code", written apart from the implementation. The
+// document is padded line by line with trailing spaces, which no fence or block rule reads, so each
+// line occurs once and can be asked about alone.
+const BOX = /^ {0,3}(?:>|[-*+]|\d+[.)])(?: |$)/;
+const referenceMarks = (rows, strict) => {
+  const marked = rows.map(() => false);
+  let open = null;
+  for (const [i, row] of rows.entries()) {
+    let rest = row;
+    for (let m = (strict ? BOX : /^\s*(?:>|[-*+]|\d+[.)])\s*/).exec(rest); m; ) {
+      rest = rest.slice(m[0].length);
+      m = (strict ? BOX : /^\s*(?:>|[-*+]|\d+[.)])\s*/).exec(rest);
+    }
+    rest = strict ? rest : rest.trimStart();
+    if (open) {
+      marked[i] = true;
+      const closer = strict ? /^ {0,3}(\S+)\s*$/.exec(rest) : /^(\S+)\s*$/.exec(rest);
+      if (closer && closer[1][0] === open[0] && closer[1].length >= open.length) {
+        if ([...closer[1]].every((c) => c === open[0])) {
+          open = null;
+        }
+      }
+      continue;
+    }
+    const head = (strict ? /^ {0,3}(`{3,}|~{3,})(.*)$/ : /^(`{3,}|~{3,})(.*)$/).exec(rest);
+    if (head && !(strict && head[1][0] === "`" && head[2].includes("`"))) {
+      open = head[1];
+      marked[i] = true;
+    }
+  }
+  return marked;
+};
+
+test("property: codeLines marks the union of a strict and a lenient reading of fences; no fence-like line, no mark", () => {
+  const random = generator(20261215);
+  const pick = (list) => list[Math.floor(random() * list.length)];
+  const fenceLine = () => {
+    const mark = pick(["`", "~"]).repeat(3 + Math.floor(random() * 3));
+    const info = pick(["", "", "sh", "js x", "a`b"]);
+    const box = pick(["", "", "- ", "1. ", "> ", "- > "]);
+    return " ".repeat(Math.floor(random() * 6)) + box + mark + info;
+  };
+  const prose = ["Some prose", "- item", "1. step", "> quote", "key words", "run();"];
+  const alphabet = [
+    () => pick(prose),
+    () => pick(prose),
+    () => "",
+    () => fenceLine(),
+    () => fenceLine(),
+    () => "```npm test``` runs the suite.",
+  ];
+  const mark = (row) => /^[\s>*+\d.)-]*(`{3}|~{3})/.test(row);
+  let withFences = 0;
+  for (let n = 0; n < 3000; n++) {
+    const count = 1 + Math.floor(random() * 9);
+    const rows = Array.from({ length: count }, (_, i) => pick(alphabet)() + " ".repeat(i + 1));
+    const text = rows.join("\n");
+    const strict = referenceMarks(rows, true);
+    const lenient = referenceMarks(rows, false);
+    for (const [i, row] of rows.entries()) {
+      const got = suggestionInCode(text, s(row, "x"));
+      if (strict[i] || lenient[i]) {
+        assert.ok(got, `line ${i} of ${JSON.stringify(text)}`);
+        withFences++;
+      }
+      if (!rows.some(mark)) {
+        assert.ok(!got, `unmarked line ${i} of ${JSON.stringify(text)}`);
+      }
+    }
+  }
+  assert.ok(withFences > 500, `only ${withFences} marked lines were exercised`);
 });

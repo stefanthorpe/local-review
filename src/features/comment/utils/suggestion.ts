@@ -98,6 +98,24 @@ const OWN_LINE = /^(?:#{1,6}(?:\s|$)|>|<|\[[^\]]*\]:|(?:([-*_])(?:\s*\1){2,}|=+|
 const KEY_LINE = /^[A-Za-z_][\w.-]*:(?:\s|$)/;
 const LIST_MARKER = /^([-*+]|\d+[.)])(?:\s|$)/;
 const FENCE_OPEN = /^(`{3,}|~{3,})/;
+// A fence is read through any block-quote and list markers in front of it (`> `, `- `, `1. `,
+// repeated), so a fence opened on a marker line is still a fence. Lenient reading: any indentation.
+// Strict reading (CommonMark): markers up to three spaces in, one space after each, and the fence
+// itself indented at most three spaces. The sticky scan is linear in the line.
+const BOX_LENIENT = /\s*(?:>|[-*+]|\d+[.)])\s*/y;
+const BOX_STRICT = / {0,3}(?:>|[-*+]|\d+[.)])(?: |$)/y;
+const withoutBoxes = (line: string, strict: boolean): string => {
+  const box = strict ? BOX_STRICT : BOX_LENIENT;
+  let at = 0;
+  for (;;) {
+    box.lastIndex = at;
+    const found = box.exec(line);
+    if (found === null) {
+      return strict ? line.slice(at) : line.slice(at).trimStart();
+    }
+    at += found[0].length;
+  }
+};
 interface Line {
   indent: string;
   content: string;
@@ -117,14 +135,15 @@ const classify = (text: string): Line[] => {
   for (const line of text.split("\n")) {
     const content = line.trimStart();
     const indent = line.slice(0, line.length - content.length);
+    const unboxed = withoutBoxes(line, false);
     if (fence !== undefined) {
       out.push({ indent, content, join: false });
-      if (new RegExp(`^${fence[0]}{${fence.length},}\\s*$`).test(content)) {
+      if (new RegExp(`^${fence[0]}{${fence.length},}\\s*$`).test(unboxed)) {
         fence = undefined;
       }
       continue;
     }
-    const opener = FENCE_OPEN.exec(content);
+    const opener = FENCE_OPEN.exec(unboxed);
     const marker = LIST_MARKER.exec(content);
     const own =
       content === "" ||
@@ -483,34 +502,56 @@ const scan = (text: string, suggestion: Suggestion): Scan => {
   }
   return { eol, starts, wanted, firsts };
 };
-// The lines of a document that are code or front matter: a fenced block from its opening fence to
-// its closer (to the end of the document when unclosed), the fence lines included, and leading
-// front matter, `---` or `+++` on the first line to the same marker on a later line (not front
-// matter when never closed). Lines are split as `scan` splits them.
-const codeLines = (text: string): boolean[] => {
-  const rows = text.split("\n").map((row) => row.replace(/\r$/, ""));
-  const marked: boolean[] = rows.map(() => false);
-  const front = /^(---|\+\+\+)\s*$/.exec(rows[0] ?? "")?.[1];
-  const close =
-    front === undefined ? -1 : rows.findIndex((row, i) => i > 0 && row.trimEnd() === front);
-  for (let i = 0; i <= close; i++) {
-    marked[i] = true;
-  }
+const STRICT_OPEN = /^ {0,3}(`{3,}|~{3,})(.*)$/;
+// Marks the fenced lines of `rows` from `first` on, under one reading of what a fence is.
+const markFences = (rows: string[], first: number, strict: boolean, marked: boolean[]) => {
   let fence: string | undefined;
-  for (const [index, row] of rows.entries()) {
-    if (index <= close) {
-      continue;
-    }
-    const content = row.trimStart();
+  for (let index = first; index < rows.length; index++) {
+    const content = withoutBoxes(rows[index] as string, strict);
     if (fence === undefined) {
-      fence = FENCE_OPEN.exec(content)?.[1];
-      marked[index] = fence !== undefined;
+      const opener = strict ? STRICT_OPEN.exec(content) : FENCE_OPEN.exec(content);
+      const open = opener?.[1];
+      // A backtick fence's info string holds no backtick: ```` ```a``` ```` is inline code.
+      if (open !== undefined && !(strict && open[0] === "`" && opener?.[2]?.includes("`"))) {
+        fence = open;
+        marked[index] = true;
+      }
     } else {
       marked[index] = true;
-      if (new RegExp(`^${fence[0]}{${fence.length},}\\s*$`).test(content)) {
+      const closer = new RegExp(`^${strict ? " {0,3}" : ""}${fence[0]}{${fence.length},}\\s*$`);
+      if (closer.test(content)) {
         fence = undefined;
       }
     }
+  }
+};
+// The lines of a document that are code or front matter. Code errs on the side of marking: a line
+// wrongly marked only costs the word view (the plain before-and-after block is always correct),
+// while a line wrongly left unmarked can hide a change that Apply writes. So where two readings of
+// the document are possible, the union is marked: fenced blocks under a lenient reading (any
+// indentation, any info string) and a strict one (CommonMark), each from the start of the document
+// and from after the front matter, the fence lines included, to the end of the document when
+// unclosed. Front matter is `---` or `+++` on the first line that is not blank (after an optional
+// byte-order mark) to the same marker (`...` also closes YAML) on a later line; not front matter
+// when never closed. Lines are split as `scan` splits them.
+const codeLines = (text: string): boolean[] => {
+  const rows = text.split("\n").map((row) => row.replace(/\r$/, ""));
+  const marked: boolean[] = rows.map(() => false);
+  const top = rows.findIndex((row) => row.replace(/^\uFEFF/, "").trim() !== "");
+  const front = /^(---|\+\+\+)\s*$/.exec((rows[top] ?? "").replace(/^\uFEFF/, ""))?.[1];
+  const close =
+    front === undefined
+      ? -1
+      : rows.findIndex(
+          (row, i) =>
+            i > top && (row.trimEnd() === front || (front === "---" && row.trimEnd() === "...")),
+        );
+  for (let i = 0; i <= close; i++) {
+    marked[i] = true;
+  }
+  for (const first of [0, close + 1]) {
+    markFences(rows, first, false, marked);
+    markFences(rows, first, true, marked);
   }
   return marked;
 };
