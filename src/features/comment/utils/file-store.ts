@@ -39,6 +39,7 @@ const UNSAFE_PATH = /[\p{Cc}\p{Zl}\p{Zp}\p{Cf}`$;&|<>"\\]/u;
 export const isSafePath = (value: string) => !UNSAFE_PATH.test(value);
 const SUGGESTION_PROBLEM =
   "suggestion must be an object with string before and after, and a non-empty before";
+const BEFORE_NEWLINE_PROBLEM = "suggestion before must not end in a newline";
 const show = (value: unknown) => JSON.stringify(value)?.slice(0, 80);
 // The first reason a review file is refused, naming the thread index so it can be fixed.
 const schemaProblem = (data: ReviewFile, file: string): string | undefined => {
@@ -97,6 +98,9 @@ const schemaProblem = (data: ReviewFile, file: string): string | undefined => {
         !g.before
       ) {
         return `${at} (${t.id}) ${SUGGESTION_PROBLEM}`;
+      }
+      if (g.before.endsWith("\n") || g.before.endsWith("\r")) {
+        return `${at} (${t.id}) ${BEFORE_NEWLINE_PROBLEM}`;
       }
     }
   }
@@ -198,10 +202,12 @@ const SELF_CHECK = [
   "t.comments.forEach((c,j)=>{if(!c||!s(c.id)||!s(c.author)||!s(c.body)||!s(c.at))bad(a+' comment '+j+' needs string id, author, body and at')});",
   "if(Object.hasOwn(t,'suggestion')){const g=t.suggestion;if(!g||typeof g!=='object'||!s(g.before)||!s(g.after)||!g.before)bad(a+' " +
     SUGGESTION_PROBLEM +
+    "');if(g.before.endsWith(String.fromCharCode(10))||g.before.endsWith(String.fromCharCode(13)))bad(a+' " +
+    BEFORE_NEWLINE_PROBLEM +
     "')}});",
   "console.log('ok')",
 ].join("");
-const guide = `<!-- local-review guide v6 -->
+const guide = `<!-- local-review guide v7 -->
 # Local Review agent guide
 
 The .local-review folder is hidden and usually gitignored, so default search may miss it.
@@ -233,10 +239,26 @@ and the file must be UTF-8 without a BOM. Thread ids must be unique within a fil
 \`line\` is where the comment was made and goes stale as code changes: locate the code by its
 \`anchor\` text near that line. Do not change \`line\` or \`anchor\`.
 A thread may carry an optional \`suggestion\` object, \`{"before":"...","after":"..."}\`, a change you propose to the source file.
-\`before\` is the exact existing text to replace: one or more whole lines, no trailing newline, and non-empty.
-\`after\` is the replacement; an empty string deletes the lines. Both must be strings, or the extension refuses the file.
-The extension shows the diff itself, so do not write one into a comment body; the user can apply the suggestion
-from the thread, which edits the source file, adds a "user" comment and resolves the thread. Leave the source file alone.
+\`before\` is the exact existing text to replace: one or more whole lines, non-empty, and it must not end in a newline.
+\`after\` is the replacement; an empty string deletes the lines together with their line break.
+Both must be strings, or the extension refuses the file.
+The extension shows the suggestion itself, as its own comment in the thread, so do not write a diff into a comment body.
+The user can apply it from the thread. That edits the source file, adds a "user" comment "Applied the suggestion." and resolves the thread.
+Leave the source file alone: do not make the change yourself. A thread resolved without that "Applied the suggestion." comment
+was declined; the user did not want the change, and you must not make it yourself.
+The review file is written at once when the user applies a suggestion, but the source edit sits in the user's editor buffer
+until it is saved (or is saved at once with auto-save), and undo in the editor does not reopen the thread.
+You may create a thread to propose a change: add a thread object with a unique \`id\`, a 1-based \`line\`, an \`anchor\` that is
+that line's text, status "open", the reason as the first comment, and a \`suggestion\`. Example thread, to add to "threads":
+\`\`\`json
+{
+  "id": "t_9c31", "line": 7, "anchor": "The product will probably launch in Q3.", "status": "open",
+  "comments": [
+    { "id": "c_01", "author": "claude", "body": "Say when: the plan fixes the date.", "at": "2026-10-28T14:10:00Z" }
+  ],
+  "suggestion": { "before": "The product will probably launch in Q3.", "after": "The product launches on 14 September." }
+}
+\`\`\`
 Resolve by setting status to "resolved" once the requested change is made; agents may resolve their own fixes.
 Reopen by setting status to "open". Delete only when the user asks: remove the thread object,
 and delete the file if it was the last thread. Re-read the file immediately before writing it

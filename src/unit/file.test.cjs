@@ -232,7 +232,7 @@ test("every review write installs or upgrades the guide without following symlin
     const store = new FileCommentStore(root, (message) => warnings.push(message));
     const thread = store.addThread("a", 1, "a", "a");
     const guide = path.join(root, ".local-review/README.md");
-    assert.match(fs.readFileSync(guide, "utf8"), /<!-- local-review guide v6 -->/);
+    assert.match(fs.readFileSync(guide, "utf8"), /<!-- local-review guide v7 -->/);
     fs.writeFileSync(guide, "old guide");
     store.reply("a", thread.id, "agent", "reply");
     assert.match(fs.readFileSync(guide, "utf8"), /find \.local-review -name '\*\.review\.json'/);
@@ -849,6 +849,9 @@ test("a malformed suggestion refuses the whole file, naming the thread, in the s
     ["before wrong type", { before: 1, after: "x" }],
     ["after wrong type", { before: "x", after: null }],
     ["empty before", { before: "", after: "x" }],
+    ["before ends in a newline", { before: "x\n", after: "y" }],
+    ["before ends in a CRLF", { before: "x\r\n", after: "y" }],
+    ["before ends in a bare CR", { before: "x\r", after: "y" }],
     ["not an object", "x"],
     ["null", null],
     ["an array", ["x", "y"]],
@@ -883,6 +886,47 @@ test("applying a suggestion appends a user comment and resolves in one write", (
     assert.equal(saved.comments[0].body, "use a better name");
     assert.deepEqual(saved.suggestion, { before: "x", after: "y" });
   });
+});
+
+test("the guide is v7 and tells an agent how to open a thread with a suggestion", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "review-"));
+  try {
+    new FileCommentStore(root).addThread("a", 1, "a", "a");
+    const guide = fs.readFileSync(path.join(root, ".local-review/README.md"), "utf8");
+    assert.match(guide, /^<!-- local-review guide v7 -->/);
+    assert.match(guide, /may create a thread/);
+    assert.match(guide, /1-based/);
+    assert.match(guide, /reason as the first comment/);
+    const examples = [...guide.matchAll(/```json\n([\s\S]*?)```/g)].map((m) => JSON.parse(m[1]));
+    const withSuggestion = examples.flatMap((e) => e.threads ?? [e]).find((th) => th.suggestion);
+    assert.ok(withSuggestion, "an example thread carries a suggestion");
+    assert.equal(withSuggestion.status, "open");
+    assert.equal(withSuggestion.comments.length, 1);
+    assert.equal(typeof withSuggestion.suggestion.before, "string");
+    assert.match(guide, /must not end in a newline/);
+    const rel = ".local-review/a.review.json";
+    const data = JSON.parse(fs.readFileSync(path.join(root, rel), "utf8"));
+    data.threads.push(withSuggestion);
+    fs.writeFileSync(path.join(root, rel), JSON.stringify(data));
+    assert.equal(selfCheck(root, rel).status, 0);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("the guide says a thread resolved without the applied comment was declined", () => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "review-"));
+  try {
+    new FileCommentStore(root).addThread("a", 1, "a", "a");
+    const guide = fs.readFileSync(path.join(root, ".local-review/README.md"), "utf8");
+    assert.match(guide, /Applied the suggestion\./);
+    assert.match(guide, /declined/);
+    assert.match(guide, /do not make the change yourself/i);
+    assert.match(guide, /editor buffer/);
+    assert.match(guide, /undo in the editor does not reopen the thread/);
+  } finally {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
 });
 
 test("the guide documents the suggestion field", () => {
