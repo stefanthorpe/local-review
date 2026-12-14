@@ -43,6 +43,10 @@ You can also click the `+` in the gutter next to any line of a file that can sto
 
 Use Reply to add a message, Resolve when the change is made, and Reopen to return a resolved thread to open. Click the trash icon to delete the whole thread, including replies.
 
+### Suggested Changes
+
+An agent can attach a suggested change to a thread. The thread then shows the change as a diff under the first comment. On an open thread with a suggestion, **Apply Suggestion** makes the edit in the file (it stays unsaved, so you can review and undo it), adds an "Applied the suggestion." comment and resolves the thread. **Show Suggestion Diff** opens VS Code's diff editor with the file as it is on the left and the file with the change applied on the right. If the text to replace has changed, the thread says the suggestion is stale and it cannot be applied. When the text appears more than once, the occurrence nearest the thread's line is used.
+
 ## Output Format
 
 With `copyOnComment` enabled, each new comment is copied in this format:
@@ -56,7 +60,7 @@ src/utils/parser.ts:15 this logic seems duplicated
 
 Each file's threads live in `.local-review/<source path>.review.json` at the root of the git repo or worktree that holds the file. Under `~/git`, that root is found by walking up to the nearest `.git`, so it works whatever folder you opened. Other files use the open folder. Files in neither cannot take comments.
 
-Each review file has a root-relative POSIX `file` path and `version: 1`. A thread has a unique `id`, a 1-based `line`, the trimmed line text as `anchor`, an `open` or `resolved` status, and a `comments` array. Each comment has an `id`, `author`, Markdown `body`, and ISO UTC `at` timestamp. Unknown fields are preserved.
+Each review file has a root-relative POSIX `file` path and `version: 1`. A thread has a unique `id`, a 1-based `line`, the trimmed line text as `anchor`, an `open` or `resolved` status, and a `comments` array. Each comment has an `id`, `author`, Markdown `body`, and ISO UTC `at` timestamp. A thread may also have a `suggestion`: `{ "before": "...", "after": "..." }`, where `before` is the exact existing text (one or more whole lines, non-empty) and `after` is the replacement (an empty string deletes). Unknown fields are preserved.
 
 The extension writes a versioned `.local-review/README.md` guide. In a repo, if git does not already ignore `.local-review/`, it offers to add it to the repo's private `.git/info/exclude`. That file is never committed. A folder outside any repo gets an offer to add it to `.gitignore`. Tip: add `.local-review/` to your global git ignore and the prompt never appears.
 

@@ -2,6 +2,14 @@
 
 All notable changes to this extension are listed here.
 
+## [0.2.0]
+
+- A thread can carry a suggested change (`suggestion` with `before` and `after`). It shows as a diff under the first comment.
+- **Apply Suggestion** on an open thread edits the file (left unsaved), adds an "Applied the suggestion." comment and resolves the thread. If the text has changed it warns and changes nothing.
+- **Show Suggestion Diff** opens the file next to the file with the suggestion applied.
+- A suggestion whose text is no longer in the file is marked stale.
+- Agent guide v6 documents the field; a malformed suggestion refuses the review file like any other schema error.
+
 ## [0.1.2]
 
 - Add a comment by typing in place: `Ctrl+Shift+C` (or the editor menu) opens a box under the line and puts the cursor in it, instead of an input at the top of the window. Press `Ctrl+Enter` (`Cmd+Enter` on macOS) or click **Add Comment** to save; `Escape` hides the box and keeps what you typed.

@@ -1,5 +1,5 @@
 ---
-version: 8
+version: 9
 ---
 
 # File-Backed Review Comments - Architecture Design
@@ -160,6 +160,7 @@ store root from Root resolution below.
 | `threads[].line` | integer | 1-based |
 | `threads[].anchor` | string | Trimmed text of the line at creation |
 | `threads[].status` | `open` \| `resolved` | |
+| `threads[].suggestion` | object, optional | `{ "before": string, "after": string }`: a change proposed to the source file. `before` is the exact existing text to replace (whole lines, no trailing newline, non-empty); `after` is the replacement, and an empty string deletes. Anything else is a schema error that names the thread |
 | `comments[].id` | string | Unique within the thread |
 | `comments[].author` | string | `user` for comments made in the editor; agent's name otherwise |
 | `comments[].body` | string | Markdown |
@@ -351,6 +352,22 @@ TDD per the RS universal rules.
   deadline; none is a fixed sleep.
 
 ## Changelog
+
+### v9 — 2026-12-14
+
+- A thread may carry an optional `suggestion` (`before`, `after`). The extension renders it as a
+  fenced `diff` block after the first comment, built from the field; the stored body is untouched.
+  A `before` no longer found in the document is shown as stale and cannot be applied. The schema
+  rule is mirrored in the agent guide's self-check (guide v6).
+- Two thread title-bar commands, shown only on an open thread with a suggestion. **Apply Suggestion**
+  replaces `before` with `after` through a `WorkspaceEdit` at the occurrence nearest the thread's
+  pinned line, leaves the edit unsaved, appends a `user` comment `Applied the suggestion.` and
+  resolves the thread; if `before` is not found it changes nothing and warns. **Show Suggestion
+  Diff** opens the diff editor with the current file against a read-only virtual document with the
+  suggestion applied.
+- A thread with a suggestion has the context value `suggest-localReviewThread:<status>:<id>`. The
+  marker leads so the id, which may hold colons, stays the tail; the menu patterns for the
+  suggestion commands are anchored.
 
 ### v8 — 2026-10-30
 
