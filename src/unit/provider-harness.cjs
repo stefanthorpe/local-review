@@ -120,6 +120,7 @@ const withProvider = async (body, options = {}) => {
           document.text = document.text.slice(0, e.start) + e.text + document.text.slice(e.end);
           edits.push(e);
         }
+        options.onApply?.();
         return true;
       },
       openTextDocument: async () => document,
