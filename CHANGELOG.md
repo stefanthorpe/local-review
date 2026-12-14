@@ -5,11 +5,12 @@ All notable changes to this extension are listed here.
 ## [0.2.0]
 
 - A thread can carry a suggested change (`suggestion` with `before` and `after`). It shows as its own comment, after the agent's latest reply, so no comment text can hide it.
-- A suggestion that keeps the line count shows each changed line in place, old words struck out and new words in bold; added or removed lines show as a diff. Document text is shown literally.
+- A suggestion shows the changed words in place across the whole suggestion, old words struck out and new words in bold. Re-wrapping a paragraph marks nothing, so only the words that changed are marked; list items, table rows, headings and quotes keep their own lines. Added or removed blocks, spacing-only changes and deletions show as a diff. Document text is shown literally and never becomes a link.
 - **Apply Suggestion** on an open thread edits the file (left unsaved), adds an "Applied the suggestion." comment and resolves the thread. Deleting lines takes their line break. If the text has changed it warns and changes nothing. A second click while the first is running does nothing, and if the review file cannot be updated after the edit, the warning says the source was already edited.
 - **Show Suggestion Diff** opens the file next to the file with the suggestion applied, exactly what Apply would leave. A preview that has expired says so instead of showing an empty file.
 - A suggestion whose text is no longer in the file is marked stale while the thread is open.
-- Agent guide v7 explains how an agent creates a thread with a suggestion, that a thread resolved without the applied comment was declined, and that the source edit stays in the editor until saved. A malformed suggestion, or a `before` that ends in a newline, refuses the review file like any other schema error.
+- A stored comment cannot pass as the extension's suggestion comment: one with the same author name is shown under a name that marks it as stored.
+- Agent guide v8 explains how an agent creates a thread with a suggestion, that a thread resolved without the applied comment was declined, and that the source edit stays in the editor until saved. It also tells agents to send only the changed whole lines and that they may re-wrap a paragraph. A malformed suggestion, a `before` that ends in a newline, or an `after` equal to `before`, refuses the review file like any other schema error.
 
 ## [0.1.2]
 

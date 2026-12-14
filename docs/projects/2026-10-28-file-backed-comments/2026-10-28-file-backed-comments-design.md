@@ -1,5 +1,5 @@
 ---
-version: 10
+version: 11
 ---
 
 # File-Backed Review Comments - Architecture Design
@@ -160,7 +160,7 @@ store root from Root resolution below.
 | `threads[].line` | integer | 1-based |
 | `threads[].anchor` | string | Trimmed text of the line at creation |
 | `threads[].status` | `open` \| `resolved` | |
-| `threads[].suggestion` | object, optional | `{ "before": string, "after": string }`: a change proposed to the source file. `before` is the exact existing text to replace (whole lines, non-empty, must not end in a newline); `after` is the replacement, and an empty string deletes the lines with their line break. Anything else is a schema error that names the thread |
+| `threads[].suggestion` | object, optional | `{ "before": string, "after": string }`: a change proposed to the source file. `before` is the exact existing text to replace (whole lines, non-empty, must not end in a newline); `after` is the replacement, must differ from `before`, and an empty string deletes the lines with their line break. Anything else is a schema error that names the thread |
 | `comments[].id` | string | Unique within the thread |
 | `comments[].author` | string | `user` for comments made in the editor; agent's name otherwise |
 | `comments[].body` | string | Markdown |
@@ -352,6 +352,32 @@ TDD per the RS universal rules.
   deadline; none is a fixed sleep.
 
 ## Changelog
+
+### v11 — 2026-12-14
+
+- The in-line view compares the whole suggestion word by word (longest common subsequence over
+  words, no dependency) instead of line by line. Consecutive prose lines are one paragraph, so a
+  line break counts as a space and re-wrapping alone marks nothing; the paragraph is shown as one
+  wrapping Markdown paragraph with adjacent removed words in one `~~run~~` and adjacent added words
+  in one `**run**`. List items (with their continuation lines), table rows, headings, block quotes,
+  fenced-code lines, blank lines and indented lines each stay on their own line with their
+  line-start escapes. A change that adds or removes a block, changes an indent or the spacing
+  between words, differs only in whitespace, has a whitespace-only side, or is a deletion keeps the
+  fenced `diff` block. The comparison is skipped for more than 1500 differing words on a side (after
+  trimming the common start and end), which bounds it to a few tens of milliseconds. A paragraph of
+  200 characters or fewer is never shortened; a longer one keeps about 60 characters of unchanged
+  text each side of a change, a stretch between two changes keeps both ends, and a single word
+  longer than that window is cut mid-word with the ellipsis.
+- The search for `before` is a line-by-line Knuth-Morris-Pratt scan, linear in the document plus
+  `before` (a 100 KB document against a 50 KB `before` took 5.8 s before). CRLF documents keep their
+  rule: every matched line but the last must end in CRLF.
+- Document text cannot become a live link: besides the URL scheme colon, the dot after `www` and
+  every `@` are escaped, which defeats the GFM `www.` and email autolinks.
+- A stored comment whose author is the extension's own `Suggested change` is shown under another
+  name that says it is a stored comment, so a review file cannot pass text off as the suggestion.
+- The schema and the self-check refuse a suggestion whose `after` equals its `before`, naming the
+  thread. Guide v8 tells an agent to send only the lines that change, as whole lines, and that it
+  may re-wrap a paragraph.
 
 ### v10 — 2026-12-14
 
