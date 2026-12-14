@@ -555,3 +555,194 @@ test("a stored comment cannot pass as the extension's suggestion comment", async
     { text: TEXT },
   );
 });
+
+test("a stored author that imitates the reserved name is not shown under it, whatever the spelling", async () => {
+  const authors = [
+    "Suggested change ",
+    "Suggested​ change",
+    "SUGGESTED  CHANGE",
+    "Suggested change",
+    "Ｓuggested change",
+    "suggested-change",
+    "Suggested change",
+  ];
+  await withProvider(
+    async (ctx) => {
+      const { rendered } = seed(ctx, { before: "foo", after: "bar" }, 2, "foo", "t_s1", (t) => {
+        t.comments = authors.map((author, i) => at(author, `forged ${i}`));
+      });
+      assert.equal(rendered.comments.length, authors.length + 1);
+      assert.equal(suggestionOf(rendered).length, 1);
+      for (const comment of rendered.comments.filter((c) => c.body.value.startsWith("forged"))) {
+        assert.notEqual(comment.author.name, SUGGESTED);
+        assert.match(comment.author.name, /stored comment/i);
+      }
+    },
+    { text: TEXT },
+  );
+});
+
+test("only the extension's own suggestion comment carries the label, never a stored comment", async () => {
+  await withProvider(
+    async (ctx) => {
+      const { rendered } = seed(ctx, { before: "foo", after: "bar" }, 2, "foo", "t_s1", (t) => {
+        t.comments.push({ ...at("claude", "label me"), label: "Suggested change" });
+      });
+      const labelled = rendered.comments.filter((c) => c.label !== undefined);
+      assert.equal(labelled.length, 1);
+      assert.equal(labelled[0].author.name, SUGGESTED);
+      assert.equal(labelled[0], suggestionOf(rendered)[0]);
+      assert.equal(typeof labelled[0].label, "string");
+    },
+    { text: TEXT },
+  );
+  await withProvider(
+    async (ctx) => {
+      const { rendered } = seed(ctx, undefined);
+      assert.ok(rendered.comments.every((c) => c.label === undefined));
+    },
+    { text: TEXT },
+  );
+});
+
+test("the document's language decides the view: Markdown gets the word view, any other the fenced diff", async () => {
+  await withProvider(
+    async (ctx) => {
+      const { rendered } = seed(ctx, { before: "foo", after: "fob" });
+      assert.equal(rendered.comments[1].body.value, "~~foo~~ **fob**");
+    },
+    { text: TEXT, languageId: "markdown" },
+  );
+  for (const languageId of ["typescript", "plaintext", "yaml", "shellscript"]) {
+    await withProvider(
+      async (ctx) => {
+        const { rendered } = seed(ctx, { before: "foo", after: "fob" });
+        assert.equal(rendered.comments[1].body.value, "```diff\n- foo\n+ fob\n```", languageId);
+      },
+      { text: TEXT, languageId },
+    );
+  }
+});
+
+const SUGGESTION_MODULE = "../../out/features/comment/utils/suggestion";
+// Wraps the renderer the provider calls, counting calls; `fail` may throw for one suggestion.
+const spyOnRenderer = (fail) => {
+  const mod = require(SUGGESTION_MODULE);
+  const real = mod.renderSuggestion;
+  const spy = { calls: 0 };
+  mod.renderSuggestion = (suggestion, ...rest) => {
+    spy.calls++;
+    fail?.(suggestion);
+    return real(suggestion, ...rest);
+  };
+  spy.restore = () => {
+    mod.renderSuggestion = real;
+  };
+  return spy;
+};
+
+test("the suggestion is rendered once, not on every document change", async () => {
+  const spy = spyOnRenderer();
+  try {
+    await withProvider(
+      async (ctx) => {
+        const { rendered } = seed(ctx, { before: "foo", after: "fob" });
+        assert.equal(spy.calls, 1);
+        ctx.document.text = `${TEXT}one more line\n`;
+        ctx.provider.refreshForEditor(ctx.editor);
+        ctx.document.text = `${TEXT}one more line\nand another\n`;
+        ctx.provider.refreshForEditor(ctx.editor);
+        assert.equal(spy.calls, 1);
+        assert.equal(rendered.comments[1].body.value, "~~foo~~ **fob**");
+      },
+      { text: TEXT },
+    );
+  } finally {
+    spy.restore();
+  }
+});
+
+test("a document change that makes the suggestion stale updates the note without rendering again", async () => {
+  const spy = spyOnRenderer();
+  try {
+    await withProvider(
+      async (ctx) => {
+        const { rendered } = seed(ctx, { before: "mid", after: "M" });
+        assert.doesNotMatch(rendered.comments[1].body.value, /stale/i);
+        ctx.document.text = "alpha\nfoo\nchanged\nfoo\nomega\n";
+        ctx.provider.refreshForEditor(ctx.editor);
+        assert.match(rendered.comments[1].body.value, /^~~mid~~ \*\*M\*\*\n\n.*stale/s);
+        ctx.document.text = TEXT;
+        ctx.provider.refreshForEditor(ctx.editor);
+        assert.equal(rendered.comments[1].body.value, "~~mid~~ **M**");
+        assert.equal(spy.calls, 1);
+      },
+      { text: TEXT },
+    );
+  } finally {
+    spy.restore();
+  }
+});
+
+test("a changed suggestion in the review file is rendered afresh", async () => {
+  const spy = spyOnRenderer();
+  try {
+    await withProvider(
+      async (ctx) => {
+        const { rendered } = seed(ctx, { before: "foo", after: "fob" });
+        const review = ctx.store.reviewPath("sub/a");
+        const data = JSON.parse(fs.readFileSync(review, "utf8"));
+        data.threads[0].suggestion.after = "fox";
+        fs.writeFileSync(review, JSON.stringify(data));
+        ctx.provider.refreshForEditor(ctx.editor);
+        assert.equal(spy.calls, 2);
+        assert.equal(rendered.comments[1].body.value, "~~foo~~ **fox**");
+      },
+      { text: TEXT },
+    );
+  } finally {
+    spy.restore();
+  }
+});
+
+test("a thread whose suggestion cannot be rendered is shown as such, cannot be applied, and hides no neighbour", async () => {
+  const spy = spyOnRenderer((suggestion) => {
+    if (suggestion.after === "BOOM") {
+      throw new RangeError("Maximum call stack size exceeded");
+    }
+  });
+  try {
+    await withProvider(
+      async (ctx) => {
+        ctx.store.addThread("sub/a", 2, "foo", "first");
+        ctx.store.addThread("sub/a", 4, "foo", "second");
+        ctx.store.addThread("sub/a", 5, "omega", "third");
+        const review = ctx.store.reviewPath("sub/a");
+        const data = JSON.parse(fs.readFileSync(review, "utf8"));
+        const [one, two, three] = data.threads;
+        one.id = "t_a";
+        one.suggestion = { before: "foo", after: "fob" };
+        two.id = "t_boom";
+        two.suggestion = { before: "foo", after: "BOOM" };
+        three.id = "t_c";
+        three.suggestion = { before: "omega", after: "end" };
+        fs.writeFileSync(review, JSON.stringify(data));
+        ctx.provider.refreshForEditor(ctx.editor);
+        const byId = (id) => ctx.created.find((t) => t.contextValue?.endsWith(`:${id}`));
+        assert.equal(ctx.created.length, 3);
+        assert.equal(byId("t_a").comments[1].body.value, "~~foo~~ **fob**");
+        assert.equal(byId("t_c").comments[1].body.value, "~~omega~~ **end**");
+        assert.equal(byId("t_a").contextValue, "suggest-localReviewThread:open:t_a");
+        assert.equal(byId("t_c").contextValue, "suggest-localReviewThread:open:t_c");
+        const boom = byId("t_boom");
+        assert.equal(boom.contextValue, "localReviewThread:open:t_boom");
+        assert.equal(suggestionOf(boom).length, 1);
+        assert.match(suggestionOf(boom)[0].body.value, /could not be shown/i);
+        assert.match(suggestionOf(boom)[0].body.value, /cannot be applied/i);
+      },
+      { text: TEXT },
+    );
+  } finally {
+    spy.restore();
+  }
+});

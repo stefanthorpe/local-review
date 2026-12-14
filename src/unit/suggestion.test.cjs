@@ -2,8 +2,13 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const {
   locateSuggestion,
-  renderSuggestion,
+  renderSuggestion: render,
 } = require("../../out/features/comment/utils/suggestion");
+
+// The word view is for Markdown documents only, so the tests below render as Markdown unless a
+// language is given.
+const renderSuggestion = (suggestion, stale, language = "markdown") =>
+  render(suggestion, stale, language);
 
 const s = (before, after) => ({ before, after });
 
@@ -399,4 +404,265 @@ test("a bare email address does not become a link: the @ is escaped (GFM email a
 test("a bare scheme address does not become a link: the colon before // is escaped (GFM URL autolink)", () => {
   assert.equal(shown("https://x.com/a"), "https\\://x.com/a");
   assert.equal(shown("ftp://x.com"), "ftp\\://x.com");
+});
+
+// A fence may be longer than three backticks when the text holds backticks.
+const FENCED = /^`{3,}diff\n/;
+const TABLE = [
+  ["echo cleaning up rm -rf build", "echo cleaning up\nrm -rf /"],
+  ["// validate input\nvalidate(input);", "// validate the input validate(input);"],
+  ["title: Plan\nversion: 1", "title: Plan version: 2"],
+  ["Line one  \nline two here", "Line one\nline two there"],
+  ["foo  bar", "baz bar"],
+  ["key\tvalue", "kex value"],
+  ["a b   ", "a c"],
+  ["- item one\n  continued here", "- item one\n        continued there"],
+];
+
+test("every row of the hidden-change table goes to the fence for a non-Markdown language", () => {
+  for (const [before, after] of TABLE) {
+    for (const language of ["typescript", "shellscript", "plaintext", "yaml", "", undefined]) {
+      const out = render(s(before, after), false, language);
+      assert.ok(FENCED.test(out), JSON.stringify([before, after, language]));
+    }
+  }
+});
+
+test("in Markdown only a soft wrap may be swallowed: the first two rows are soft wraps, the rest go to the fence", () => {
+  assert.equal(renderSuggestion(s(...TABLE[0]), false), "echo cleaning up rm -rf ~~build~~ **/**");
+  assert.equal(
+    renderSuggestion(s(...TABLE[1]), false),
+    "// validate **the** input validate(input);",
+  );
+  for (const [before, after] of TABLE.slice(2)) {
+    assert.ok(FENCED.test(renderSuggestion(s(before, after), false)), JSON.stringify(before));
+  }
+});
+
+test("any other whitespace difference sends a Markdown suggestion to the fence", () => {
+  const cases = [
+    ["one two\nthree", "one two three\r\nfour"],
+    ["one\r\ntwo three", "one\ntwo there"],
+    ["one\rtwo three", "one two there"],
+    ["one two three", "one two there"],
+    ["one two three", "one​two there"],
+    ["one two three", "one two there"],
+    ["one two\nthree four", "one two\\\nthree five"],
+    ["one two  three", "one two  four"],
+    ["one two three", "one two four "],
+    ["one\ttwo", "one\tthree"],
+    ["- a b\n  c d", "- a b\n   c e"],
+    ["- a b\n  c d", "- a b\n c e"],
+  ];
+  for (const [before, after] of cases) {
+    assert.ok(FENCED.test(renderSuggestion(s(before, after), false)), JSON.stringify(before));
+  }
+});
+
+test("a line-ending-only difference is a no-change, not a word view", () => {
+  assert.ok(FENCED.test(renderSuggestion(s("a b\r\nc", "a b\nc"), false)));
+});
+
+test("a list item's soft wrap at its content indent is still swallowed in Markdown", () => {
+  assert.equal(
+    renderSuggestion(s("1. one two\n   three four", "1. one two three five"), false),
+    "1\\. one two three ~~four~~ **five**",
+  );
+});
+
+test("front matter, HTML and code are never joined", () => {
+  const cases = [
+    ["---\ntitle: a\n---", "--- title: b ---"],
+    ["title: a\nowner: me", "title: a owner: you"],
+    ["<div>\nhello there", "<div> hello here"],
+    ["```\nfoo bar\n```", "``` foo bar ```"],
+  ];
+  for (const [before, after] of cases) {
+    assert.ok(FENCED.test(renderSuggestion(s(before, after), false)), JSON.stringify(before));
+  }
+});
+
+// A pseudo-random generator, so a failure repeats.
+const generator = (seed) => () => {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+};
+const PIECES = [
+  "a",
+  "b",
+  "ab",
+  "foo",
+  " ",
+  " ",
+  "  ",
+  "\t",
+  "\n",
+  "\n",
+  "\r\n",
+  "\r",
+  " ",
+  "​",
+  " ",
+  "- ",
+  "1. ",
+  "  ",
+  "   ",
+  "\\",
+  "# ",
+  "| ",
+  "> ",
+  "k: ",
+  "<b>",
+  "`",
+  "*",
+  "~",
+];
+const unescape = (text) => text.replace(/\\(.)/gs, "$1");
+// Reads a word view back as the two strings it claims to show: the unchanged and removed words
+// (before), the unchanged and added words (after). Written apart from the code under test.
+const readBack = (shown) => {
+  const sides = { before: [], after: [] };
+  for (const block of shown.split("\n\n")) {
+    const indent = /^ */.exec(block)[0].length;
+    const body = block.slice(indent);
+    const parts = { before: [], after: [] };
+    const piece = /~~((?:\\.|[^\\~])*)~~|\*\*((?:\\.|[^\\*])*)\*\*|((?:\\.|[^\\~*])+)/gs;
+    let at = 0;
+    for (const m of body.matchAll(piece)) {
+      assert.equal(m.index, at, `unparsed text in ${JSON.stringify(shown)}`);
+      at = m.index + m[0].length;
+      if (m[1] !== undefined) {
+        parts.before.push(unescape(m[1]));
+      } else if (m[2] !== undefined) {
+        parts.after.push(unescape(m[2]));
+      } else {
+        parts.before.push(unescape(m[3]));
+        parts.after.push(unescape(m[3]));
+      }
+    }
+    for (const side of ["before", "after"]) {
+      const text = parts[side].join(" ").replace(/ {2,}/g, " ").trim();
+      sides[side].push(body === "" ? "" : " ".repeat(indent) + text);
+    }
+  }
+  return { before: sides.before.join("\n"), after: sides.after.join("\n") };
+};
+// True when `shown` equals `real` except that single spaces stand where a line break was: each
+// shown line is a real line followed by " " and the next real line (indent dropped) any number of
+// times, and a dropped indent is empty or a list item's content offset.
+const onlySoftWraps = (shown, real) => {
+  const want = real.split("\n");
+  let next = 0;
+  for (const line of shown.split("\n")) {
+    const head = want[next++];
+    if (head === undefined || !line.startsWith(head)) {
+      return false;
+    }
+    let rest = line.slice(head.length);
+    while (rest !== "") {
+      const row = want[next++];
+      if (row === undefined) {
+        return false;
+      }
+      const dropped = /^ */.exec(row)[0].length;
+      const marker = /^ *(?:[-*+]|\d+[.)]) /.exec(head);
+      const expected = marker ? marker[0].length : 0;
+      if (dropped !== expected || !rest.startsWith(` ${row.slice(dropped)}`)) {
+        return false;
+      }
+      rest = rest.slice(1 + row.length - dropped);
+    }
+  }
+  return next === want.length;
+};
+const randomText = (random) => {
+  let out = "";
+  for (let n = 1 + Math.floor(random() * 14); n > 0; n--) {
+    out += PIECES[Math.floor(random() * PIECES.length)];
+  }
+  return out;
+};
+const mutate = (random, text) => {
+  const at = Math.floor(random() * (text.length + 1));
+  const piece = PIECES[Math.floor(random() * PIECES.length)];
+  return random() < 0.5
+    ? text.slice(0, at) + piece + text.slice(at)
+    : text.slice(0, at) + text.slice(at + 1);
+};
+
+test("property: whenever the word view is returned both sides are rebuilt, apart from soft wraps; other languages never get it", () => {
+  const random = generator(20261214);
+  let wordViews = 0;
+  for (let n = 0; n < 20000; n++) {
+    const before = randomText(random);
+    const after = n % 2 === 0 ? mutate(random, mutate(random, before)) : randomText(random);
+    if (!before || before.endsWith("\n") || before.endsWith("\r") || after === before) {
+      continue;
+    }
+    const input = JSON.stringify([before, after]);
+    for (const language of ["typescript", "plaintext", "yaml", "", "Markdown", "mdx"]) {
+      assert.ok(FENCED.test(render(s(before, after), false, language)), `${language} ${input}`);
+    }
+    const out = render(s(before, after), false, "markdown");
+    if (FENCED.test(out)) {
+      continue;
+    }
+    wordViews++;
+    const back = readBack(out);
+    assert.ok(onlySoftWraps(back.before, before), `before ${input} ${JSON.stringify(back)}`);
+    assert.ok(onlySoftWraps(back.after, after), `after ${input} ${JSON.stringify(back)}`);
+  }
+  assert.ok(wordViews > 100, `only ${wordViews} word views were exercised`);
+});
+
+test("a mostly rewritten sentence reads as at most two change pairs, not confetti", () => {
+  const out = renderSuggestion(
+    s(
+      "We should ship the beta to all users at the end of next week",
+      "Ship it to everyone as soon as the legal review is done",
+    ),
+    false,
+  );
+  assert.ok((out.match(/~~/g) ?? []).length <= 4, out);
+  assert.ok(out.startsWith("~~"), out);
+});
+
+test("a short unchanged run between two changes is folded into one pair", () => {
+  assert.equal(
+    renderSuggestion(s("one two three four five six seven", "one 2 three 4 five six seven"), false),
+    "one ~~two three four~~ **2 three 4** five six seven",
+  );
+  assert.equal(
+    renderSuggestion(s("one two three four five six", "one 2 three four 5 six"), false),
+    "one ~~two three four five~~ **2 three four 5** six",
+  );
+});
+
+test("an unchanged run of three words keeps two separate pairs", () => {
+  assert.equal(
+    renderSuggestion(s("one two three four five six", "one 2 three four five 6"), false),
+    "one ~~two~~ **2** three four five ~~six~~ **6**",
+  );
+});
+
+test("the fence shows unchanged leading and trailing lines as context", () => {
+  assert.equal(
+    render(s("- one", "- one\n- two"), false, "markdown"),
+    "```diff\n  - one\n+ - two\n```",
+  );
+  assert.equal(
+    render(s("a\nb\nc\nd", "a\nB\nC\nd"), false, "typescript"),
+    "```diff\n  a\n- b\n- c\n+ B\n+ C\n  d\n```",
+  );
+  assert.equal(render(s("a\nb", "x\ny"), false, "typescript"), "```diff\n- a\n- b\n+ x\n+ y\n```");
+  assert.equal(render(s("a\nb", ""), false, "typescript"), "```diff\n- a\n- b\n```");
+});
+
+test("a suggestion with 200,000 backtick runs renders without throwing", () => {
+  const heavy = "`a".repeat(200000);
+  const out = render(s("x", heavy), false, "typescript");
+  assert.ok(out.startsWith("``diff\n") || out.startsWith("```diff\n"));
+  assert.ok(out.endsWith("`"));
 });

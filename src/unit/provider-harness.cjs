@@ -35,7 +35,12 @@ const withProvider = async (body, options = {}) => {
     },
   };
   // `options.text` gives the document real content that edits through applyEdit change.
-  const document = { uri, lineCount: 1, lineAt: () => ({ text: "line" }) };
+  const document = {
+    uri,
+    lineCount: 1,
+    lineAt: () => ({ text: "line" }),
+    languageId: options.languageId ?? "markdown",
+  };
   const edits = [];
   const diffs = [];
   const contentProviders = {};

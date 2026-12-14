@@ -6,7 +6,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { addGitExclude, addReviewIgnore, FileCommentStore } from "./file-store";
 import { isNoRepository, ownGitDir, runGit } from "./git";
 import { repin } from "./anchor";
-import { locateSuggestion, renderSuggestion } from "./suggestion";
+import { locateSuggestion, renderSuggestion, withStale, type Suggestion } from "./suggestion";
 import { isUnderGitHome, resolveRoot } from "./root";
 import { getEditorFileName } from "../../editor/utils/detector";
 import { formatStandardComment } from "./format";
@@ -34,9 +34,20 @@ const SUGGESTION_MARKER = "suggest-";
 const MAX_PREVIEWS = 20;
 const PREVIEW_EXPIRED = "Preview expired. Reopen it from the thread.";
 const SUGGESTION_AUTHOR = "Suggested change";
-// A stored comment that carries the suggestion's own author name is shown under this one instead,
-// so a review file cannot pass its text off as the extension's suggestion.
+// Only the extension's own suggestion comment carries this label; a stored comment never does, so
+// the label, not the author name, tells the real one from an imitation.
+const SUGGESTION_LABEL = "Local Review suggestion";
+// A stored comment whose author name reads as the suggestion's (compared as letters only, after
+// NFKC normalisation and case folding, so spacing, case and invisible characters do not matter) is
+// shown under this name instead, so a review file cannot pass its text off as the suggestion.
 const IMPOSTOR_AUTHOR = `${SUGGESTION_AUTHOR} (stored comment, not from the extension)`;
+const lettersOnly = (name: string) =>
+  name
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[^\p{L}]/gu, "");
+const RESERVED_AUTHOR = lettersOnly(SUGGESTION_AUTHOR);
+const SUGGESTION_UNSHOWN = "_This suggestion could not be shown, so it cannot be applied._";
 const NOT_STORABLE =
   "Comments are only saved for files in a git repository under ~/git, or under the open folder.";
 
@@ -112,11 +123,29 @@ export const createCommentProvider = (
     }
     return { store, relative: resolved.relative, root: resolved.root };
   };
+  // The rendered suggestion of each thread, by file and thread id. It depends only on the
+  // suggestion and the language, so a document change recomputes the stale note alone.
+  const suggestionBodies = new Map<string, { key: string; body: string }>();
+  const suggestionBody = (id: string, suggestion: Suggestion, language: string) => {
+    const key = JSON.stringify([suggestion.before, suggestion.after, language]);
+    const cached = suggestionBodies.get(id);
+    if (cached?.key === key) {
+      return cached.body;
+    }
+    const body = renderSuggestion(suggestion, false, language);
+    suggestionBodies.set(id, { key, body });
+    return body;
+  };
   const clear = (key: string) => {
     for (const thread of threads.get(key)?.values() ?? []) {
       thread.dispose();
     }
     threads.delete(key);
+    for (const id of suggestionBodies.keys()) {
+      if (id.startsWith(`${key}\0`)) {
+        suggestionBodies.delete(id);
+      }
+    }
   };
   const inodeOf = (dir: string) => {
     try {
@@ -207,7 +236,8 @@ export const createCommentProvider = (
     if (!editor || disposed) {
       return;
     }
-    const uri = editor.document.uri;
+    const document = editor.document;
+    const uri = document.uri;
     const info = storeFor(uri);
     if (!info) {
       return;
@@ -239,7 +269,7 @@ export const createCommentProvider = (
     );
     const text = lines.join("\n");
     const snapshot = createHash("sha256")
-      .update(JSON.stringify([values, lines]))
+      .update(JSON.stringify([values, lines, document.languageId]))
       .digest("hex");
     if (snapshots.get(key) === snapshot) {
       return;
@@ -251,21 +281,35 @@ export const createCommentProvider = (
       const pinned = repin(item.line, item.anchor, lines);
       const line = Math.max(0, Math.min(lines.length - 1, pinned.line - 1));
       const range = new vscode.Range(line, 0, line, 0);
-      const comments = item.comments.map((c) => ({
+      const comments: vscode.Comment[] = item.comments.map((c) => ({
         body: new vscode.MarkdownString(c.body),
         mode: vscode.CommentMode.Preview,
-        author: { name: c.author === SUGGESTION_AUTHOR ? IMPOSTOR_AUTHOR : c.author },
+        author: { name: lettersOnly(c.author) === RESERVED_AUTHOR ? IMPOSTOR_AUTHOR : c.author },
       }));
+      let applicable = false;
       if (item.suggestion) {
         // Its own comment, so no stored body can hide or swallow it: directly after the last
-        // comment that is not the user's, else after the first, else the only one.
+        // comment that is not the user's, else after the first, else the only one. One
+        // suggestion that cannot be rendered must not stop the other threads of the file, so it
+        // is shown as unshown and carries no marker, which is what makes Apply available.
         const lastOther = item.comments.map((c) => c.author !== "user").lastIndexOf(true);
         const at = lastOther >= 0 ? lastOther + 1 : Math.min(1, comments.length);
-        const stale = item.status === "open" && !locateSuggestion(text, item.suggestion, 0);
+        let shown = SUGGESTION_UNSHOWN;
+        try {
+          const stale = item.status === "open" && !locateSuggestion(text, item.suggestion, 0);
+          shown = withStale(
+            suggestionBody(`${key}\0${item.id}`, item.suggestion, document.languageId),
+            stale,
+          );
+          applicable = true;
+        } catch {
+          suggestionBodies.delete(`${key}\0${item.id}`);
+        }
         comments.splice(at, 0, {
-          body: new vscode.MarkdownString(renderSuggestion(item.suggestion, stale)),
+          body: new vscode.MarkdownString(shown),
           mode: vscode.CommentMode.Preview,
           author: { name: SUGGESTION_AUTHOR },
+          label: SUGGESTION_LABEL,
         });
       }
       let thread = rendered.get(item.id);
@@ -283,7 +327,7 @@ export const createCommentProvider = (
       }
       remaining.delete(item.id);
       thread.label = pinned.outdated ? "Local Review (outdated)" : "Local Review";
-      thread.contextValue = `${item.suggestion ? SUGGESTION_MARKER : ""}localReviewThread:${item.status}:${item.id}`;
+      thread.contextValue = `${applicable ? SUGGESTION_MARKER : ""}localReviewThread:${item.status}:${item.id}`;
       thread.state =
         item.status === "resolved"
           ? vscode.CommentThreadState.Resolved
@@ -292,6 +336,7 @@ export const createCommentProvider = (
     for (const id of remaining) {
       rendered.get(id)?.dispose();
       rendered.delete(id);
+      suggestionBodies.delete(`${key}\0${id}`);
     }
     threads.set(key, rendered);
   };

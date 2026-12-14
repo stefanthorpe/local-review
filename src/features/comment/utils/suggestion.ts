@@ -14,7 +14,11 @@ const lines = (text: string) => text.split(/\r\n|\r|\n/);
 // The fence is one backtick longer than the longest run inside the suggestion, so the content
 // cannot close the block early.
 const fenceFor = (content: string) => {
-  const longest = Math.max(0, ...(content.match(/`+/g) ?? []).map((run) => run.length));
+  // A loop, not Math.max(...runs): a spread of a huge number of runs overflows the call stack.
+  let longest = 0;
+  for (const run of content.match(/`+/g) ?? []) {
+    longest = Math.max(longest, run.length);
+  }
   return "`".repeat(Math.max(3, longest + 1));
 };
 const CONTEXT_LIMIT = 200;
@@ -72,58 +76,98 @@ const keepEnds = (context: string) =>
     ? context
     : `${keepHead(context)} ${keepTail(context).slice(1)}`;
 
-// A word, or the start of a block. `key` is what is compared; `sep` is an unusual gap (not a single
-// space) after a word inside a line, so a spacing change cannot go unseen. A block start carries
-// its indentation in `indent`, which makes an indent change a difference in structure.
+// A word, or the start of a block. `key` is what is compared. A block start carries its
+// indentation in `indent`, which makes an indent change a difference in structure.
 interface Token {
   key: string;
   word: string;
-  sep: string;
   indent?: string;
 }
-// Lines that stand alone: headings, block quotes, table rows, rules and setext underlines.
-const OWN_LINE = /^(?:#{1,6}(?:\s|$)|>|(?:[-*_]{3,}|={2,})\s*$)|\|/;
-const LIST_MARKER = /^(?:[-*+]|\d+[.)])(?:\s|$)/;
+// Whitespace the word view can show is a single space and a line break, nothing else: a tab, a
+// carriage return, a Unicode space or line separator and a zero-width or other invisible character
+// are all refused here, and so are a run of spaces, a trailing space (a hard break) and a
+// backslash at the end of a line. Indentation at the start of a line is structure, and is kept.
+const ODD_CHARACTER = /[^\S ]|[\p{Cc}\p{Cf}ᅟᅠㅤ⠀ﾠ]/u;
+const plainSpacing = (text: string) =>
+  text.split("\n").every((line) => !ODD_CHARACTER.test(line) && !/ $|\S {2,}|\\$/.test(line));
+// Lines that stand alone: headings, block quotes, HTML, link definitions, table rows, rules,
+// setext underlines, and `key: value` lines (front matter).
+const OWN_LINE = /^(?:#{1,6}(?:\s|$)|>|<|\[[^\]]*\]:|(?:[-*_]{3,}|={2,})\s*$)|\|/;
+const KEY_LINE = /^[A-Za-z_][\w.-]*:(?:\s|$)/;
+const LIST_MARKER = /^([-*+]|\d+[.)])(?:\s|$)/;
 const FENCE_OPEN = /^(`{3,}|~{3,})/;
-// The suggestion as a flat run of tokens. Consecutive prose lines are one paragraph (a line break
-// is a space); a list item takes its continuation lines; every other line is a block of its own.
-const tokenize = (text: string): Token[] => {
-  const out: Token[] = [];
-  let open: "item" | "prose" | undefined;
+interface Line {
+  indent: string;
+  content: string;
+  // True when the line is a soft-wrapped continuation of the line before it: the only thing the
+  // word view may swallow.
+  join: boolean;
+}
+// Which lines continue the one before. Consecutive prose lines at no indent are one paragraph; a
+// list item takes the lines indented to its content, and no others; every other line (fenced
+// code, a heading, a table row, front matter, anything indented) is a block of its own.
+const classify = (text: string): Line[] => {
+  const out: Line[] = [];
+  let open: "prose" | number | undefined;
   let fence: string | undefined;
-  const words = (content: string) => {
-    for (const match of content.matchAll(/(\S+)(\s*)/g)) {
-      const last = match.index + match[0].length === content.length;
-      out.push({
-        key: `w${match[1]}`,
-        word: match[1] as string,
-        sep: last || match[2] === " " ? "" : (match[2] as string),
-      });
-    }
-  };
-  for (const line of lines(text)) {
+  // Split on line feeds only: a carriage return is refused before this runs, and if one gets
+  // through, the integrity check must see it as text, not as a break.
+  for (const line of text.split("\n")) {
     const content = line.trimStart();
     const indent = line.slice(0, line.length - content.length);
-    const start = () => out.push({ key: `b${indent}`, word: "", sep: "", indent });
     if (fence !== undefined) {
-      start();
-      words(content);
+      out.push({ indent, content, join: false });
       if (new RegExp(`^${fence[0]}{${fence.length},}\\s*$`).test(content)) {
         fence = undefined;
       }
       continue;
     }
     const opener = FENCE_OPEN.exec(content);
-    const own = content === "" || opener !== null || OWN_LINE.test(content);
-    const marker = LIST_MARKER.test(content);
-    if (open && !own && !marker && (open === "item" || indent === "")) {
-      words(content);
+    const marker = LIST_MARKER.exec(content);
+    const own =
+      content === "" || opener !== null || OWN_LINE.test(content) || KEY_LINE.test(content);
+    const join =
+      open !== undefined &&
+      !own &&
+      !marker &&
+      (open === "prose" ? indent === "" : indent.length === open);
+    out.push({ indent, content, join });
+    if (join) {
       continue;
     }
-    start();
-    words(content);
     fence = opener?.[1];
-    open = own ? undefined : marker ? "item" : indent === "" ? "prose" : undefined;
+    open = own
+      ? undefined
+      : marker
+        ? indent.length + (marker[1] as string).length + 1
+        : indent === ""
+          ? "prose"
+          : undefined;
+  }
+  return out;
+};
+// The text with only its soft wraps normalised: each continuation line joined to the one before
+// by a single space. Nothing else about it changes.
+const normaliseWraps = (text: string): string => {
+  const out: string[] = [];
+  for (const { indent, content, join } of classify(text)) {
+    if (join) {
+      out[out.length - 1] += ` ${content}`;
+    } else {
+      out.push(indent + content);
+    }
+  }
+  return out.join("\n");
+};
+const tokenize = (text: string): Token[] => {
+  const out: Token[] = [];
+  for (const { indent, content, join } of classify(text)) {
+    if (!join) {
+      out.push({ key: `b${indent}`, word: "", indent });
+    }
+    for (const word of content.match(/\S+/g) ?? []) {
+      out.push({ key: `w${word}`, word });
+    }
   }
   return out;
 };
@@ -132,8 +176,7 @@ interface Op {
   token: Token;
 }
 // The shortest edit between two token runs (longest common subsequence), deletions before
-// additions. Undefined when the runs are too large to compare, or when two equal words differ in
-// their spacing, which marks cannot show.
+// additions. Undefined when the runs are too large to compare.
 const diffTokens = (a: Token[], b: Token[]): Op[] | undefined => {
   let head = 0;
   while (head < a.length && head < b.length && a[head]?.key === b[head]?.key) {
@@ -152,16 +195,7 @@ const diffTokens = (a: Token[], b: Token[]): Op[] | undefined => {
   if (midA.length > MAX_DIFF_TOKENS || midB.length > MAX_DIFF_TOKENS) {
     return undefined;
   }
-  const ops: Op[] = [];
-  const same = (x: Token | undefined, y: Token | undefined) => {
-    ops.push({ op: "=", token: y as Token });
-    return (x as Token).sep === (y as Token).sep;
-  };
-  for (let i = 0; i < head; i++) {
-    if (!same(a[i], b[i])) {
-      return undefined;
-    }
-  }
+  const ops: Op[] = b.slice(0, head).map((token) => ({ op: "=", token }));
   const width = midB.length + 1;
   const table = new Uint16Array((midA.length + 1) * width);
   for (let i = midA.length - 1; i >= 0; i--) {
@@ -176,9 +210,7 @@ const diffTokens = (a: Token[], b: Token[]): Op[] | undefined => {
   let j = 0;
   while (i < midA.length || j < midB.length) {
     if (i < midA.length && j < midB.length && midA[i]?.key === midB[j]?.key) {
-      if (!same(midA[i], midB[j])) {
-        return undefined;
-      }
+      ops.push({ op: "=", token: midB[j] as Token });
       i++;
       j++;
     } else if (
@@ -191,10 +223,8 @@ const diffTokens = (a: Token[], b: Token[]): Op[] | undefined => {
       ops.push({ op: "+", token: midB[j++] as Token });
     }
   }
-  for (let k = 0; k < tail; k++) {
-    if (!same(a[a.length - tail + k], b[b.length - tail + k])) {
-      return undefined;
-    }
+  for (const token of b.slice(b.length - tail)) {
+    ops.push({ op: "=", token });
   }
   return ops;
 };
@@ -206,6 +236,58 @@ interface Block {
   indent: string;
   runs: Run[];
 }
+// An unchanged stretch this short between two changes is folded into them, so a heavy rewrite
+// reads as one struck-out and one bold span instead of a scatter of marks.
+const FOLD_WORDS = 2;
+type Segment =
+  | { kind: "same"; words: string[] }
+  | { kind: "change"; removed: string[]; added: string[] };
+const toRuns = (items: { op: Op["op"]; word: string }[]): Run[] => {
+  const segments: Segment[] = [];
+  for (const { op, word } of items) {
+    const last = segments.at(-1);
+    if (op === "=") {
+      if (last?.kind === "same") {
+        last.words.push(word);
+      } else {
+        segments.push({ kind: "same", words: [word] });
+      }
+    } else if (last?.kind === "change") {
+      (op === "-" ? last.removed : last.added).push(word);
+    } else {
+      segments.push({
+        kind: "change",
+        removed: op === "-" ? [word] : [],
+        added: op === "+" ? [word] : [],
+      });
+    }
+  }
+  const folded: Segment[] = [];
+  for (const segment of segments) {
+    const between = folded.at(-1);
+    const previous = folded.at(-2);
+    if (
+      segment.kind === "change" &&
+      between?.kind === "same" &&
+      between.words.length <= FOLD_WORDS &&
+      previous?.kind === "change"
+    ) {
+      folded.pop();
+      previous.removed.push(...between.words, ...segment.removed);
+      previous.added.push(...between.words, ...segment.added);
+    } else {
+      folded.push(segment);
+    }
+  }
+  return folded.flatMap((segment): Run[] =>
+    segment.kind === "same"
+      ? [{ op: "=", words: segment.words }]
+      : [
+          ...(segment.removed.length ? [{ op: "-" as const, words: segment.removed }] : []),
+          ...(segment.added.length ? [{ op: "+" as const, words: segment.added }] : []),
+        ],
+  );
+};
 const renderBlock = ({ indent, runs }: Block): string => {
   if (runs.length === 0) {
     return NBSP;
@@ -237,60 +319,107 @@ const renderBlock = ({ indent, runs }: Block): string => {
   }
   return NBSP.repeat(indent.length) + parts.join(" ");
 };
-// The prose view: one wrapping Markdown paragraph per block, the changed words struck out
-// (removed) and in bold (added), the rest as context. Undefined when the change cannot be shown
-// that way: nothing but whitespace differs, a block is added or removed, or it is too large.
-const proseView = (before: string, after: string): string | undefined => {
+// One side of the word view put back together: the unchanged words and those of the other kind
+// than `skip`, each block on its own line.
+const rebuild = (blocks: Block[], skip: Op["op"]) =>
+  blocks
+    .map(({ indent, runs }) =>
+      // A blank line is drawn as a bare non-breaking space; any other block with its indentation as
+      // one space for each character of it.
+      runs.length === 0
+        ? ""
+        : " ".repeat(indent.length) +
+          runs
+            .filter((run) => run.op !== skip)
+            .flatMap((run) => run.words)
+            .join(" "),
+    )
+    .join("\n");
+// The word view: one wrapping Markdown paragraph per block, the changed words struck out
+// (removed) and in bold (added), the rest as context. It is used only when it loses nothing:
+// undefined when nothing but a soft wrap differs, a block is added or removed, it is too large, or
+// either side, rebuilt from the view's own runs, is not the real text apart from its soft wraps.
+const wordView = (before: string, after: string): string | undefined => {
+  if (!plainSpacing(before) || !plainSpacing(after)) {
+    return undefined;
+  }
   const ops = diffTokens(tokenize(before), tokenize(after));
   if (!ops) {
     return undefined;
   }
-  const blocks: Block[] = [];
+  const items: { indent: string; ops: { op: Op["op"]; word: string }[] }[] = [];
   for (const { op, token } of ops) {
     if (token.indent !== undefined) {
       if (op !== "=") {
         return undefined;
       }
-      blocks.push({ indent: token.indent, runs: [] });
+      items.push({ indent: token.indent, ops: [] });
       continue;
     }
-    const runs = blocks.at(-1)?.runs;
-    if (!runs) {
+    const block = items.at(-1);
+    if (!block) {
       return undefined;
     }
-    const last = runs.at(-1);
-    if (last?.op === op) {
-      last.words.push(token.word);
-    } else {
-      runs.push({ op, words: [token.word] });
-    }
+    block.ops.push({ op, word: token.word });
   }
+  const blocks = items.map(({ indent, ops: words }) => ({ indent, runs: toRuns(words) }));
   if (!blocks.some((block) => block.runs.some((run) => run.op !== "="))) {
+    return undefined;
+  }
+  // The one integrity check: what the view claims to remove and keep is the real before, and
+  // what it claims to add and keep is the real after, apart from soft wraps.
+  if (
+    rebuild(blocks, "+") !== normaliseWraps(before) ||
+    rebuild(blocks, "-") !== normaliseWraps(after)
+  ) {
     return undefined;
   }
   return blocks.map(renderBlock).join("\n\n");
 };
-// The text the extension shows for a suggestion; an agent never hand-writes it. The change is
-// marked word by word across the whole suggestion, so re-wrapping a paragraph marks nothing;
-// otherwise (and for a deletion, or text that is only whitespace) it is a fenced `diff` block.
-// Document text never reaches the output as live Markdown or HTML.
-export const renderSuggestion = (suggestion: Suggestion, stale: boolean): string => {
-  const prose =
-    suggestion.before.trim() === "" || suggestion.after.trim() === ""
-      ? undefined
-      : proseView(suggestion.before, suggestion.after);
-  let shown = prose;
-  if (shown === undefined) {
-    const before = lines(suggestion.before);
-    const after = lines(suggestion.after);
-    const body = [
-      ...before.map((line) => `- ${line}`),
-      ...(suggestion.after === "" ? [] : after.map((line) => `+ ${line}`)),
-    ];
-    const fence = fenceFor(body.join("\n"));
-    shown = `${fence}diff\n${body.join("\n")}\n${fence}`;
+// The fenced diff: removed lines with `- `, added lines with `+ `, and the lines the two share at
+// the start and the end as context, with a two-space prefix. A deletion shows no context.
+const fencedDiff = ({ before, after }: Suggestion): string => {
+  const old = lines(before);
+  const next = after === "" ? [] : lines(after);
+  let head = 0;
+  while (head < old.length && head < next.length && old[head] === next[head]) {
+    head++;
   }
-  return stale ? `${shown}\n\n${STALE_NOTE}` : shown;
+  let tail = 0;
+  while (
+    tail < old.length - head &&
+    tail < next.length - head &&
+    old[old.length - 1 - tail] === next[next.length - 1 - tail]
+  ) {
+    tail++;
+  }
+  const body = [
+    ...old.slice(0, head).map((line) => `  ${line}`),
+    ...old.slice(head, old.length - tail).map((line) => `- ${line}`),
+    ...next.slice(head, next.length - tail).map((line) => `+ ${line}`),
+    ...old.slice(old.length - tail).map((line) => `  ${line}`),
+  ].join("\n");
+  const fence = fenceFor(body);
+  return `${fence}diff\n${body}\n${fence}`;
+};
+export const withStale = (shown: string, stale: boolean): string =>
+  stale ? `${shown}\n\n${STALE_NOTE}` : shown;
+// The text the extension shows for a suggestion; an agent never hand-writes it. For a Markdown
+// document, and only when it loses nothing, the change is marked word by word across the whole
+// suggestion, so re-wrapping a paragraph marks nothing. Every other document, and every
+// suggestion the word view cannot show without loss (or a deletion, or text that is only
+// whitespace), gets a fenced `diff` block. Document text never reaches the output as live
+// Markdown or HTML.
+export const renderSuggestion = (
+  suggestion: Suggestion,
+  stale: boolean,
+  language: string | undefined,
+): string => {
+  const words =
+    language !== "markdown" || suggestion.before.trim() === "" || suggestion.after.trim() === ""
+      ? undefined
+      : wordView(suggestion.before, suggestion.after);
+  return withStale(words ?? fencedDiff(suggestion), stale);
 };
 // Where to apply a suggestion: the whole-line occurrence of `before` nearest `line` (0-based),
 // the earlier one on a tie. `after` comes back in the document's own line endings. The
