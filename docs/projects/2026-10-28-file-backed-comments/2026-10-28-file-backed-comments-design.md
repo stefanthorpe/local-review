@@ -1,5 +1,5 @@
 ---
-version: 11
+version: 12
 ---
 
 # File-Backed Review Comments - Architecture Design
@@ -352,6 +352,38 @@ TDD per the RS universal rules.
   deadline; none is a fixed sleep.
 
 ## Changelog
+
+### v12 — 2026-12-14
+
+- The word view is used only when it is lossless; otherwise the fenced `diff` block is. One rule
+  with one integrity check replaces the earlier special cases. The word view is offered for
+  Markdown documents only (the provider passes the document's language), so every other language
+  always gets the fenced block. Inside Markdown the only difference the view may swallow is a soft
+  wrap: one line break (with a list item's content indent) exchanged for one space. Tabs, runs of
+  spaces, trailing spaces, a hard break (two trailing spaces or a trailing backslash), a changed
+  continuation indent, a carriage return, Unicode line or space separators and zero-width or other
+  invisible characters send the whole suggestion to the fence, and so do front matter (`key: value`
+  lines), HTML, link definitions, fenced and indented code, which are never joined. After the runs
+  are built, the view's before (unchanged plus removed words) and after (unchanged plus added
+  words) are rebuilt and each is compared with the real string with only its soft wraps
+  normalised; any difference returns the fence. A property test feeds random pairs from an
+  alphabet of spaces, tabs, double and trailing spaces, backslash line ends, CRLF, U+2028, U+200B,
+  list markers and indents, and asserts both rebuilds and that no other language gets the view.
+- The schema and the self-check also refuse an `after` equal to `before` once line endings are
+  normalised. Guide v9 says the word view is for Markdown documents and other files get the plain
+  diff block.
+- The extension's own suggestion comment carries `vscode.Comment.label`, which no stored comment
+  ever has. A stored author that matches the reserved name after NFKC normalisation, case folding
+  and removing everything but letters is renamed, so spacing, case and invisible characters no
+  longer pass.
+- The rendered suggestion is cached per thread (it depends only on `before`, `after` and the
+  language); a document change recomputes the stale flag alone. One thread whose rendering throws
+  is shown as "could not be shown", with no `suggest-` marker so it cannot be applied, and does
+  not stop the other threads of the file. The longest backtick run is found with a loop, not
+  `Math.max(...runs)`, which threw for about 130,000 runs.
+- A heavy rewrite reads as one `~~old~~ **new**` pair: an unchanged run of two words or fewer
+  between two changes is folded into both sides. The fenced block shows lines the two sides share
+  at the start and the end as context with a two-space prefix.
 
 ### v11 — 2026-12-14
 
